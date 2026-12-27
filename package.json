@@ -1,0 +1,21 @@
+{
+  "name": "kinetic",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Kinetic — Prototype de Pong roguelite vertical (TypeScript + Vite + Canvas 2D + PWA)",
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-pwa": "^0.21.2",
+    "workbox-window": "^7.4.1"
+  }
+}
