@@ -10,20 +10,38 @@ export const ARENA = {
   wallX: 16,
   goalTopY: 112,
   goalBottomY: 798,
-  enemyPaddleY: 186,
+  brickZoneTopY: 122,
+  enemyPaddleY: 232,
+  minionRowY: 288,
   playerPaddleY: 740,
   ballRadius: 10,
-  baseBallSpeed: 540,
-  maxBallSpeed: 1220,
-  parryWindowMs: 150,
-  parryCooldownMs: 420,
-  perfectHitstopMs: 52,
-  shockwaveCost: 40,
-  shockwaveCooldownMs: 550,
-  shockwaveMaxRadius: 185,
-  shockwaveDuration: 0.32,
-  playerMaxHp: 5,
+  baseBallSpeed: 520,
+  maxBallSpeed: 1180,
+  // Raquette joueur (cap dur pour empêcher de bloquer tout le terrain)
+  basePlayerPaddleWidth: 102,
+  maxPlayerPaddleWidth: 168,
+  // Parade / Smash (timing exigeant mais gratifiant)
+  parryWindowMs: 130,
+  maxParryWindowMs: 205,
+  parryCooldownMs: 620,
+  perfectHitstopMs: 56,
+  koHitstopMs: 115,
+  // Onde de choc (identité distincte : multi-balles, perce-mur, étourdissement)
+  shockwaveCost: 42,
+  minShockwaveCost: 26,
+  shockwaveCooldownMs: 680,
+  shockwaveMaxRadius: 195,
+  maxShockwaveRadius: 255,
+  shockwaveDuration: 0.34,
+  // Vies joueur (départ exigeant à 3, extensible jusqu'à 5 via méta-progression)
+  basePlayerMaxHp: 3,
+  absoluteMaxPlayerHp: 5,
+  // Multi-balles & paliers
+  maxAllyBalls: 3,
+  maxTotalBalls: 5,
   rallyThresholdStep: 5,
+  maxMultiplierCap: 5.25,
+  maxRelicHudSlots: 6,
 } as const;
 
 export const PALETTE = {
@@ -38,9 +56,58 @@ export const PALETTE = {
   orange: '#f97316',
   orangeSoft: 'rgba(249, 115, 22, 0.28)',
   danger: '#fb7185',
+  ally: '#34d399',
+  shard: '#facc15',
 } as const;
 
-export type GamePhase = 'title' | 'playing' | 'paused' | 'relic-draft' | 'gameover';
+export type GamePhase =
+  | 'title'
+  | 'shop'
+  | 'guide'
+  | 'playing'
+  | 'paused'
+  | 'relic-draft'
+  | 'gameover';
+
+export type BallKind = 'main' | 'ally' | 'hostile';
+
+export type BossArchetype =
+  | 'sentinel'
+  | 'fortress'
+  | 'swarm'
+  | 'multiball'
+  | 'sovereign';
+
+export type BrickKind = 'normal' | 'armored' | 'explosive';
+
+export interface BrickState {
+  id: number;
+  x: number; // coin gauche
+  y: number; // coin haut
+  width: number;
+  height: number;
+  hp: number;
+  maxHp: number;
+  kind: BrickKind;
+  hitFlash: number;
+}
+
+export interface MinionState {
+  id: number;
+  x: number; // centre X
+  y: number; // centre Y
+  width: number;
+  height: number;
+  vx: number;
+  speed: number;
+  minX: number;
+  maxX: number;
+  hp: number;
+  maxHp: number;
+  hitFlash: number;
+  stunTimer: number;
+  patrolPhase: number;
+}
 
 export interface Vec2 {
   x: number;
@@ -49,38 +116,55 @@ export interface Vec2 {
 
 export interface RoomConfig {
   room: number;
+  tier: number;
+  archetype: BossArchetype;
   bossName: string;
   bossSubtitle: string;
-  bossMaxHp: number;
+  bossMechanicHint: string;
   enemyPaddleWidth: number;
   enemySpeed: number;
   enemyReaction: number;
   enemySpinPower: number;
   enemyErrorMargin: number;
   baseBallSpeed: number;
+  brickRows: number;
+  brickCols: number;
+  armoredChance: number;
+  explosiveCount: number;
+  minionCount: number;
+  minionHp: number;
+  minionWidth: number;
+  multiBallInterval: number; // 0 = désactivé
+  maxHostileBalls: number;
 }
 
 export interface RelicModifiers {
   playerWidthBonus: number;
-  baseDamageBonus: number;
-  perfectDamageMultiplier: number;
+  perfectBrickDamageBonus: number;
+  shockwavePierceBonus: number;
   energyGainMultiplier: number;
   shockwaveRadiusBonus: number;
   shockwaveCostDiscount: number;
+  shockwaveStunBonus: number;
   parryWindowBonusMs: number;
   wallEnergyBonus: number;
   rallySpeedBonus: number;
   maxMultiplierBonus: number;
+  minionBonusDamage: number;
+  allyBallOnPerfectChance: number; // 0 = off, >0 = nb de parfaits requis? On utilise un compteur dédié
+  allyBallsPerTrigger: number;
+  healEveryRooms: number;
 }
 
 export interface RelicDefinition {
   id: string;
   name: string;
+  shortCode: string;
   tag: string;
-  hookLabel: string;
   description: string;
-  accent: 'orange' | 'cyan' | 'white';
-  apply: (ctx: RelicContext) => () => void;
+  accent: 'orange' | 'cyan' | 'white' | 'ally';
+  maxStacks: number;
+  apply: (ctx: RelicContext, stack: number) => () => void;
 }
 
 export interface RelicContext {
@@ -88,7 +172,8 @@ export interface RelicContext {
   modifiers: RelicModifiers;
   healPlayer: (amount: number) => void;
   addEnergy: (amount: number) => void;
-  dealBonusBossDamage: (amount: number, label: string) => void;
+  spawnAllyBall: (x: number, y: number) => boolean;
+  damageNearestBrick: (amount: number, label: string) => boolean;
   pulseScreen: (strength: number, color: string) => void;
   spawnFloatingText: (text: string, x: number, y: number, color: string) => void;
 }
@@ -96,8 +181,74 @@ export interface RelicContext {
 export interface ActiveRelicSummary {
   id: string;
   name: string;
+  shortCode: string;
   tag: string;
-  accent: 'orange' | 'cyan' | 'white';
+  description: string;
+  accent: 'orange' | 'cyan' | 'white' | 'ally';
+  stacks: number;
+  maxStacks: number;
+}
+
+export interface DraftOption {
+  id: string;
+  name: string;
+  shortCode: string;
+  tag: string;
+  description: string;
+  accent: 'orange' | 'cyan' | 'white' | 'ally';
+  currentStacks: number;
+  maxStacks: number;
+  isRepair?: boolean;
+}
+
+export interface MetaUpgradeDef {
+  id: MetaUpgradeId;
+  name: string;
+  shortDesc: string;
+  maxLevel: number;
+  costs: readonly number[];
+  accent: 'orange' | 'cyan' | 'white' | 'ally' | 'shard';
+  formatBonus: (level: number) => string;
+}
+
+export type MetaUpgradeId =
+  | 'maxHp'
+  | 'paddleWidth'
+  | 'parryWindow'
+  | 'energyGain'
+  | 'shockwavePower'
+  | 'shardGain';
+
+export interface MetaState {
+  shards: number;
+  bestScore: number;
+  bestRoom: number;
+  totalRuns: number;
+  totalBosses: number;
+  tutorialDismissed: boolean;
+  upgrades: Record<MetaUpgradeId, number>;
+}
+
+export interface MetaUpgradeSnapshot {
+  id: MetaUpgradeId;
+  name: string;
+  shortDesc: string;
+  level: number;
+  maxLevel: number;
+  nextCost: number | null;
+  bonusText: string;
+  accent: 'orange' | 'cyan' | 'white' | 'ally' | 'shard';
+  canAfford: boolean;
+}
+
+export interface RunRewardSummary {
+  roomsCleared: number;
+  bricksBroken: number;
+  minionsBroken: number;
+  perfectHits: number;
+  shardsEarned: number;
+  isNewBestScore: boolean;
+  isNewBestRoom: boolean;
 }
 
 export interface HudSnapshot {
@@ -105,12 +256,20 @@ export interface HudSnapshot {
   room: number;
   bossName: string;
   bossSubtitle: string;
-  bossHp: number;
-  bossMaxHp: number;
+  bossMechanicHint: string;
+  bossArchetype: BossArchetype;
+  bossBricksAlive: number;
+  bossBricksTotal: number;
+  bossMinionsAlive: number;
+  bossMultiBallCharge: number; // 0..1 si le boss prépare une balle hostile
+  bossStunned: boolean;
+  activeBalls: number;
   playerHp: number;
   playerMaxHp: number;
   score: number;
   bestScore: number;
+  shards: number;
+  runShardsEarned: number;
   rallyCount: number;
   maxRally: number;
   multiplier: number;
@@ -122,16 +281,18 @@ export interface HudSnapshot {
   skillReady: boolean;
   skillCooldownRatio: number;
   perfectCount: number;
+  bricksBroken: number;
+  minionsBroken: number;
   relics: ActiveRelicSummary[];
-  draftOptions: Array<{
-    id: string;
-    name: string;
-    tag: string;
-    hookLabel: string;
-    description: string;
-    accent: 'orange' | 'cyan' | 'white';
-  }>;
+  draftOptions: DraftOption[];
+  metaUpgrades: MetaUpgradeSnapshot[];
+  lastRunReward: RunRewardSummary | null;
   muted: boolean;
+  koBannerText: string | null;
+  returnPhaseFromGuide: 'title' | 'paused';
+  bestRoom: number;
+  totalRuns: number;
+  totalBosses: number;
 }
 
 export interface FloatingCallout {

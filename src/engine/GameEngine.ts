@@ -6,33 +6,38 @@ import {
   PALETTE,
   type GamePhase,
   type HudSnapshot,
+  type MetaUpgradeId,
   type RelicContext,
   type RelicModifiers,
   type RoomConfig,
+  type RunRewardSummary,
 } from './types';
 import { Ball } from '../entities/Ball';
 import { createRoomConfig, EnemyBoss } from '../entities/EnemyBoss';
 import { Paddle } from '../entities/Paddle';
+import { MetaSystem } from '../systems/MetaSystem';
 import { ParticleSystem } from '../systems/ParticleSystem';
 import { PhysicsSystem, type ActiveShockwave } from '../systems/PhysicsSystem';
 import { RallySystem } from '../systems/RallySystem';
 import { createDefaultModifiers, RelicSystem } from '../systems/RelicSystem';
 
-const BEST_SCORE_STORAGE_KEY = 'kinetic.bestScore.v1';
-
 /**
- * Cœur du jeu Kinetic : boucle fixe découplée du rendu, gestion du DPR,
- * micro-freeze (hitstop 52 ms), screen shake, fond cyber-épuré et orchestration des systèmes.
+ * Cœur du jeu Kinetic :
+ * - Boucle fixe découplée du rendu, gestion du DPR, hitstop, screen shake
+ * - Multi-balles (principale, alliées vertes, hostiles roses)
+ * - Mur de briques cassables, raquettes sbires avec PV, K.O. instantané au but
+ * - Méta-progression roguelite persistante (Éclats & Forge)
  */
 export class GameEngine {
   readonly events = new EventBus();
   private readonly audio = new AudioSynth();
+  private readonly meta = new MetaSystem();
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly input: InputManager;
   private readonly onHudUpdate: (snapshot: HudSnapshot) => void;
 
-  private readonly ball = new Ball();
+  private balls: Ball[] = [new Ball('main')];
   private readonly paddle = new Paddle();
   private readonly boss = new EnemyBoss();
   private readonly physics = new PhysicsSystem();
@@ -44,12 +49,29 @@ export class GameEngine {
   private activeShockwaves: ActiveShockwave[] = [];
 
   private phase: GamePhase = 'title';
+  private returnPhaseFromSub: 'title' | 'paused' | 'gameover' = 'title';
   private room = 1;
+  private roomsCleared = 0;
   private roomConfig: RoomConfig = createRoomConfig(1);
-  private playerHp: number = ARENA.playerMaxHp;
+  private playerMaxHp: number = ARENA.basePlayerMaxHp;
+  private playerHp: number = ARENA.basePlayerMaxHp;
+  private playerInvulnTimer = 0;
+
   private score = 0;
-  private bestScore = 0;
+  private runShardsEarned = 0;
   private perfectCount = 0;
+  private bricksBroken = 0;
+  private minionsBroken = 0;
+  private lastRunReward: RunRewardSummary | null = null;
+
+  // Séquence de célébration K.O. avant le draft de reliques
+  private koTransitionTimer = 0;
+  private koBannerText: string | null = null;
+  private bossIntroBannerTimer = 0;
+
+  // Petits repères contextuels en salle 1 (disparaissent dès que maîtrisés)
+  private hintUsedParry = false;
+  private hintUsedShockwave = false;
 
   private rafId: number | null = null;
   private lastTimestamp = 0;
@@ -58,7 +80,6 @@ export class GameEngine {
   private shakeIntensity = 0;
   private hudEmitTimer = 0;
 
-  // Dimensions écran / transformation arène logique → pixels CSS
   private viewWidth = 0;
   private viewHeight = 0;
   private arenaScale = 1;
@@ -73,7 +94,6 @@ export class GameEngine {
     }
     this.ctx = context;
     this.onHudUpdate = onHudUpdate;
-    this.bestScore = this.loadBestScore();
 
     this.input = new InputManager(canvas, {
       onPauseToggle: () => this.togglePause(),
@@ -81,6 +101,8 @@ export class GameEngine {
     });
 
     this.wireCoreFeedbackListeners();
+    this.playerMaxHp = this.meta.startingMaxHp;
+    this.playerHp = this.playerMaxHp;
     this.setupRoom(1, false);
     this.handleResize();
     window.addEventListener('resize', this.handleResize);
@@ -91,16 +113,35 @@ export class GameEngine {
   startNewRun(): void {
     this.audio.unlock();
     this.relics.reset();
-    this.modifiers = createDefaultModifiers();
+    this.modifiers = createDefaultModifiers({
+      paddleWidthBonus: this.meta.paddleWidthBonus,
+      parryWindowBonusMs: this.meta.parryWindowBonusMs,
+      energyGainBonus: this.meta.energyGainBonus,
+      shockwaveRadiusBonus: this.meta.shockwaveRadiusBonus,
+      shockwaveCostDiscount: this.meta.shockwaveCostDiscount,
+    });
     this.rally.resetForRun();
     this.particles.clear();
     this.activeShockwaves = [];
+
+    this.playerMaxHp = this.meta.startingMaxHp;
+    this.playerHp = this.playerMaxHp;
+    this.playerInvulnTimer = 0;
+    this.roomsCleared = 0;
     this.score = 0;
+    this.runShardsEarned = 0;
     this.perfectCount = 0;
-    this.playerHp = ARENA.playerMaxHp;
+    this.bricksBroken = 0;
+    this.minionsBroken = 0;
+    this.lastRunReward = null;
+    this.koTransitionTimer = 0;
+    this.koBannerText = null;
     this.hitstopTimer = 0;
     this.shakeIntensity = 0;
+    this.hintUsedParry = this.meta.tutorialDismissed;
+    this.hintUsedShockwave = this.meta.tutorialDismissed;
     this.input.resetBuffers();
+
     this.setupRoom(1, true);
     this.phase = 'playing';
     this.emitHudSnapshot();
@@ -114,6 +155,49 @@ export class GameEngine {
       this.phase = 'playing';
       this.lastTimestamp = performance.now();
       this.emitHudSnapshot();
+    } else if (this.phase === 'guide' || this.phase === 'shop') {
+      this.closeSubOverlay();
+    }
+  }
+
+  openShop(from: 'title' | 'gameover' | 'paused' = 'title'): void {
+    this.audio.unlock();
+    this.returnPhaseFromSub = from;
+    this.phase = 'shop';
+    this.emitHudSnapshot();
+  }
+
+  openGuide(from: 'title' | 'paused' = 'title'): void {
+    this.audio.unlock();
+    this.returnPhaseFromSub = from;
+    this.phase = 'guide';
+    this.emitHudSnapshot();
+  }
+
+  closeSubOverlay(): void {
+    this.phase = this.returnPhaseFromSub;
+    this.lastTimestamp = performance.now();
+    this.emitHudSnapshot();
+  }
+
+  returnToTitle(): void {
+    this.setupRoom(1, false);
+    this.phase = 'title';
+    this.koTransitionTimer = 0;
+    this.koBannerText = null;
+    this.emitHudSnapshot();
+  }
+
+  buyMetaUpgrade(id: MetaUpgradeId): void {
+    this.audio.unlock();
+    const ok = this.meta.purchaseUpgrade(id);
+    if (ok) {
+      if (this.phase === 'title' || this.phase === 'shop' || this.phase === 'gameover') {
+        this.playerMaxHp = this.meta.startingMaxHp;
+        this.playerHp = this.playerMaxHp;
+      }
+      this.audio.playUpgradeBuy();
+      this.emitHudSnapshot();
     }
   }
 
@@ -126,6 +210,7 @@ export class GameEngine {
     this.paddle.syncWidth(this.modifiers.playerWidthBonus);
     this.setupRoom(this.room + 1, true);
     this.phase = 'playing';
+    this.koBannerText = null;
     this.particles.emitRing(ARENA.width * 0.5, ARENA.height * 0.5, 240, PALETTE.cyan, 0.45, 3);
     this.emitHudSnapshot();
   }
@@ -159,24 +244,42 @@ export class GameEngine {
       events: this.events,
       modifiers: this.modifiers,
       healPlayer: (amount) => {
-        this.playerHp = Math.min(ARENA.playerMaxHp, this.playerHp + amount);
+        const before = this.playerHp;
+        this.playerHp = Math.min(this.playerMaxHp, this.playerHp + amount);
+        if (this.playerHp > before) {
+          this.particles.emitCallout('+1 PV', this.paddle.x, this.paddle.y - 38, PALETTE.ally, 15);
+        }
       },
       addEnergy: (amount) => {
         this.rally.addEnergy(amount);
       },
-      dealBonusBossDamage: (amount, label) => {
-        if (this.phase !== 'playing' || this.boss.isDefeated) return;
-        const dmg = this.boss.applyDamage(amount, true, this.boss.x);
-        this.score += dmg * 6;
-        this.particles.emitBurst(this.boss.x, this.boss.y, PALETTE.orange, 10, {
-          speedMin: 80,
-          speedMax: 240,
-          size: 4.5,
+      spawnAllyBall: (x, y) => this.spawnAllyBall(x, y),
+      damageNearestBrick: (amount, label) => {
+        const living = this.boss.bricks.filter((b) => b.hp > 0);
+        if (living.length === 0) return false;
+        const target = living[Math.floor(Math.random() * living.length)]!;
+        const { destroyed, chainHits } = this.boss.damageBrick(target, amount);
+        if (destroyed) this.bricksBroken += 1;
+        const cx = target.x + target.width * 0.5;
+        const cy = target.y + target.height * 0.5;
+        this.audio.playBrickHit(destroyed, target.kind === 'explosive');
+        this.particles.emitBurst(cx, cy, PALETTE.orange, destroyed ? 10 : 6, {
+          speedMin: 70,
+          speedMax: 220,
+          size: 4,
         });
-        this.particles.emitCallout(label, this.boss.x, this.boss.bottom + 24, PALETTE.orange, 13);
-        if (this.boss.isDefeated) {
-          this.handleRoomClear();
+        this.particles.emitCallout(label, cx, cy, PALETTE.orange, 12);
+        for (const ch of chainHits) {
+          if (ch.destroyed) this.bricksBroken += 1;
+          this.particles.emitBurst(
+            ch.brick.x + ch.brick.width * 0.5,
+            ch.brick.y + ch.brick.height * 0.5,
+            PALETTE.orange,
+            8,
+            { size: 4 },
+          );
         }
+        return true;
       },
       pulseScreen: (strength, color) => {
         this.particles.pulseFlash(strength, color);
@@ -187,131 +290,196 @@ export class GameEngine {
     };
   }
 
-  /**
-   * Abonne les retours audio et visuels (particules, shake, micro-freeze)
-   * directement au bus d'événements pour garder la physique pure.
-   */
+  private spawnAllyBall(x: number, y: number): boolean {
+    const allyCount = this.balls.filter((b) => !b.dead && b.kind === 'ally').length;
+    if (allyCount >= ARENA.maxAllyBalls || this.balls.length >= ARENA.maxTotalBalls) {
+      return false;
+    }
+    const ball = new Ball('ally');
+    ball.x = Math.max(ARENA.wallX + 18, Math.min(ARENA.width - ARENA.wallX - 18, x));
+    ball.y = y;
+    const angle = (Math.random() * 2 - 1) * 0.55;
+    ball.setVelocityFromAngle(this.roomConfig.baseBallSpeed * 0.96, angle, -1);
+    this.balls.push(ball);
+    this.particles.emitRing(ball.x, ball.y, 44, PALETTE.ally, 0.24, 2);
+    return true;
+  }
+
+  private spawnHostileBall(): void {
+    if (this.balls.length >= ARENA.maxTotalBalls) return;
+    const ball = new Ball('hostile');
+    ball.x = this.boss.x;
+    ball.y = this.boss.bottom + ball.radius + 10;
+    const angle = (Math.random() * 2 - 1) * 0.48;
+    ball.setVelocityFromAngle(this.roomConfig.baseBallSpeed * 0.92, angle, 1);
+    this.balls.push(ball);
+
+    this.audio.playBossSpawnBall();
+    this.particles.emitRing(ball.x, ball.y, 70, PALETTE.danger, 0.34, 3);
+    this.particles.emitCallout('MULTI-BALLE !', ball.x, ball.y + 30, PALETTE.danger, 14);
+    this.events.emit('onBossSpawnBall', { boss: this.boss, x: ball.x, y: ball.y });
+  }
+
   private wireCoreFeedbackListeners(): void {
     this.events.on('onPaddleHit', ({ ball, impactFactor, isPerfect }) => {
-      if (isPerfect) return; // feedback enrichi dans onPerfectHit
+      if (isPerfect) return;
       this.audio.playPaddleHit(this.rally.multiplier);
       const dir = -Math.PI * 0.5 + impactFactor * 0.5;
-      this.particles.emitBurst(ball.x, ball.y + ball.radius, PALETTE.white, 9, {
+      this.particles.emitBurst(ball.x, ball.y + ball.radius, PALETTE.white, 8, {
         dirAngle: dir,
         spread: 1.4,
         speedMin: 80,
-        speedMax: 230,
-        size: 4,
+        speedMax: 220,
+        size: 3.8,
       });
-      this.addShake(2.8);
+      this.addShake(2.4);
     });
 
     this.events.on('onPerfectHit', ({ ball, previousSpin }) => {
       this.perfectCount += 1;
+      this.hintUsedParry = true;
+      if (this.hintUsedParry && this.hintUsedShockwave) {
+        this.meta.dismissTutorial();
+      }
+
       this.audio.playPerfectHit();
-      // Micro-freeze (52 ms) + léger screen shake pour l'impact arcade
       this.hitstopTimer = ARENA.perfectHitstopMs / 1000;
-      this.addShake(11);
-      this.particles.pulseFlash(0.24, PALETTE.orange);
-      this.particles.emitRing(ball.x, ball.y, 128, PALETTE.orange, 0.34, 4);
-      this.particles.emitBurst(ball.x, ball.y, PALETTE.orange, 22, {
-        speedMin: 140,
-        speedMax: 440,
-        size: 6,
-        life: 0.44,
+      this.addShake(10);
+      this.particles.pulseFlash(0.2, PALETTE.orange);
+      this.particles.emitRing(ball.x, ball.y, 122, PALETTE.orange, 0.34, 4);
+      this.particles.emitBurst(ball.x, ball.y, PALETTE.orange, 18, {
+        speedMin: 130,
+        speedMax: 420,
+        size: 5.5,
+        life: 0.42,
       });
-      this.particles.emitBurst(ball.x, ball.y, PALETTE.white, 10, {
-        speedMin: 110,
-        speedMax: 300,
-        size: 4,
-        life: 0.32,
-      });
-      const label = Math.abs(previousSpin) > 0.35 ? 'PERFECT · BREAK!' : 'PERFECT!';
-      this.particles.emitCallout(label, ball.x, ball.y - 34, PALETTE.orange, 17);
+      const label = Math.abs(previousSpin) > 0.35 ? 'PARFAIT · BRISE-COURBE' : 'PARFAIT !';
+      this.particles.emitCallout(label, ball.x, ball.y - 34, PALETTE.orange, 15);
     });
 
     this.events.on('onWallBounce', ({ side, x, y }) => {
       this.audio.playWallBounce();
       const angle = side === 'left' ? 0 : Math.PI;
       const color = this.rally.energyRatio > 0.55 ? PALETTE.orange : PALETTE.white;
-      this.particles.emitBurst(x, y, color, 6, {
+      this.particles.emitBurst(x, y, color, 5, {
         dirAngle: angle,
-        spread: 1.5,
+        spread: 1.4,
         speedMin: 60,
-        speedMax: 185,
-        size: 3.5,
-        life: 0.24,
+        speedMax: 175,
+        size: 3.2,
+        life: 0.22,
       });
-      this.addShake(1.6);
+      this.addShake(1.3);
     });
 
-    this.events.on('onEnemyHit', ({ damage, isShieldHit, isPerfect, isShockwave, x, y }) => {
-      if (isShieldHit) {
-        this.audio.playShieldHit();
-        const color = isPerfect || isShockwave ? PALETTE.orange : PALETTE.cyan;
-        this.particles.emitBurst(x, y, color, isPerfect ? 14 : 8, {
+    this.events.on('onBrickHit', ({ destroyed, isExplosive, isPerfect, isShockwave, x, y }) => {
+      this.audio.playBrickHit(destroyed, isExplosive);
+      const color = isExplosive
+        ? PALETTE.orange
+        : isShockwave || isPerfect
+          ? PALETTE.orange
+          : PALETTE.cyan;
+      this.particles.emitBurst(x, y, color, destroyed ? (isExplosive ? 22 : 12) : 6, {
+        speedMin: 70,
+        speedMax: isExplosive ? 380 : 250,
+        size: destroyed ? 5 : 3.5,
+        life: isExplosive ? 0.48 : 0.3,
+      });
+      if (isExplosive && destroyed) {
+        this.particles.emitRing(x, y, 108, PALETTE.orange, 0.34, 4);
+        this.particles.emitCallout('BOOM !', x, y - 8, PALETTE.orange, 16);
+        this.addShake(9);
+      } else if (destroyed) {
+        this.addShake(3.2);
+      }
+    });
+
+    this.events.on('onMinionHit', ({ destroyed, x, y }) => {
+      this.audio.playMinionHit(destroyed);
+      this.particles.emitBurst(x, y, destroyed ? PALETTE.danger : PALETTE.cyan, destroyed ? 18 : 8, {
+        speedMin: 90,
+        speedMax: destroyed ? 340 : 210,
+        size: destroyed ? 5.2 : 3.8,
+      });
+      if (destroyed) {
+        this.particles.emitRing(x, y, 86, PALETTE.danger, 0.32, 3);
+        this.particles.emitCallout('SBIRE DÉTRUIT', x, y - 16, PALETTE.danger, 13);
+        this.addShake(7);
+      } else {
+        this.addShake(3.5);
+      }
+    });
+
+    this.events.on('onEnemyShieldHit', ({ isShockwave, x, y }) => {
+      this.audio.playShieldHit();
+      if (isShockwave) {
+        this.particles.emitRing(x, y, 96, PALETTE.orange, 0.32, 3.5);
+        this.particles.emitCallout('ÉTOURDI !', x, y + 26, PALETTE.orange, 15);
+        this.addShake(7.5);
+      } else {
+        this.particles.emitBurst(x, y, PALETTE.cyan, 8, {
           dirAngle: Math.PI * 0.5,
           spread: 1.7,
           speedMin: 80,
-          speedMax: 250,
-          size: 4.5,
+          speedMax: 240,
+          size: 4,
         });
-        if (damage > 0) {
-          this.particles.emitCallout(`-${damage}`, x, y + 24, PALETTE.orange, 14);
-          this.addShake(5.5);
-        } else {
-          this.addShake(2.2);
-        }
-        return;
+        this.addShake(2.2);
       }
+    });
 
-      // Impact direct sur la zone de but ennemie
-      const heavy = isPerfect || isShockwave || damage >= 36;
-      this.audio.playBossHit(heavy);
-      this.addShake(heavy ? 10 : 6);
-      this.particles.pulseFlash(heavy ? 0.2 : 0.11, heavy ? PALETTE.orange : PALETTE.cyan);
-      this.particles.emitRing(x, y, heavy ? 145 : 95, heavy ? PALETTE.orange : PALETTE.cyan, 0.36, 3.5);
-      this.particles.emitBurst(x, y, PALETTE.cyan, 18, {
+    this.events.on('onBossGoalKO', ({ x, y }) => {
+      this.audio.playBossKO();
+      this.hitstopTimer = ARENA.koHitstopMs / 1000;
+      this.addShake(15);
+      this.particles.pulseFlash(0.3, PALETTE.orange);
+      this.particles.emitRing(x, y, 280, PALETTE.orange, 0.62, 5);
+      this.particles.emitRing(ARENA.width * 0.5, y + 40, 320, PALETTE.cyan, 0.7, 4);
+      this.particles.emitBurst(x, y + 10, PALETTE.orange, 32, {
         dirAngle: Math.PI * 0.5,
-        spread: Math.PI * 0.9,
-        speedMin: 120,
-        speedMax: 380,
-        size: 5.5,
+        spread: Math.PI,
+        speedMin: 150,
+        speedMax: 520,
+        size: 6.5,
+        life: 0.65,
       });
-      if (heavy) {
-        this.particles.emitBurst(x, y, PALETTE.orange, 12, {
-          dirAngle: Math.PI * 0.5,
-          spread: Math.PI * 0.85,
-          speedMin: 130,
-          speedMax: 360,
-          size: 5,
-        });
-      }
-      this.particles.emitCallout(`-${damage}`, x, y + 34, heavy ? PALETTE.orange : PALETTE.cyan, heavy ? 20 : 17);
+      this.particles.emitBurst(ARENA.width * 0.5, y + 24, PALETTE.cyan, 26, {
+        dirAngle: Math.PI * 0.5,
+        spread: Math.PI,
+        speedMin: 120,
+        speedMax: 440,
+        size: 5.5,
+        life: 0.6,
+      });
+      this.particles.emitCallout('K.O. ! BUT !', ARENA.width * 0.5, ARENA.height * 0.42, PALETTE.orange, 28);
     });
 
     this.events.on('onRallyThreshold', ({ threshold, multiplier }) => {
       this.audio.playRallyThreshold(threshold / ARENA.rallyThresholdStep);
       this.particles.emitRing(ARENA.width * 0.5, ARENA.height * 0.5, 220, PALETTE.orange, 0.42, 2.5);
       this.particles.emitCallout(
-        `RALLY ${threshold} · x${multiplier.toFixed(2).replace(/\.00$/, '')}`,
+        `RALLY ${threshold} · x${multiplier.toFixed(2).replace(/\.?0+$/, '')}`,
         ARENA.width * 0.5,
         ARENA.height * 0.46,
         PALETTE.orange,
-        18,
+        17,
       );
     });
 
-    this.events.on('onSkillUsed', ({ x, y, radius, hitBall }) => {
+    this.events.on('onSkillUsed', ({ x, y, radius, ballsHit }) => {
+      this.hintUsedShockwave = true;
+      if (this.hintUsedParry && this.hintUsedShockwave) {
+        this.meta.dismissTutorial();
+      }
       this.audio.playShockwave();
-      this.addShake(hitBall ? 8.5 : 4.5);
+      this.addShake(ballsHit > 0 ? 8.5 : 4);
       this.particles.emitRing(x, y, radius, PALETTE.orange, ARENA.shockwaveDuration, 4);
-      this.particles.emitBurst(x, y, PALETTE.orange, 16, {
+      this.particles.emitBurst(x, y, PALETTE.orange, 14, {
         dirAngle: -Math.PI * 0.5,
         spread: Math.PI,
         speedMin: 120,
-        speedMax: 340,
-        size: 5,
+        speedMax: 320,
+        size: 4.8,
       });
     });
 
@@ -321,19 +489,6 @@ export class GameEngine {
       this.particles.pulseFlash(0.28, PALETTE.danger);
       this.particles.emitCallout('BRÈCHE -1 PV', ARENA.width * 0.5, ARENA.playerPaddleY - 48, PALETTE.danger, 17);
     });
-
-    this.events.on('onRoomClear', () => {
-      this.audio.playRoomClear();
-      this.particles.pulseFlash(0.26, PALETTE.cyan);
-      this.particles.emitRing(ARENA.width * 0.5, ARENA.goalTopY + 40, 290, PALETTE.cyan, 0.55, 4);
-      this.particles.emitBurst(ARENA.width * 0.5, ARENA.goalTopY + 20, PALETTE.cyan, 28, {
-        dirAngle: Math.PI * 0.5,
-        spread: Math.PI,
-        speedMin: 120,
-        speedMax: 430,
-        size: 6,
-      });
-    });
   }
 
   private setupRoom(roomNumber: number, resetServe: boolean): void {
@@ -342,13 +497,18 @@ export class GameEngine {
     this.boss.configure(this.roomConfig);
     this.paddle.reset(this.modifiers.playerWidthBonus);
     this.activeShockwaves = [];
+    this.koTransitionTimer = 0;
+    this.koBannerText = null;
+    this.bossIntroBannerTimer = resetServe ? 2.4 : 0;
+
+    const mainBall = new Ball('main');
     if (resetServe) {
-      this.ball.resetForServe(this.paddle.x, this.paddle.top - this.ball.radius - 18, 0.72);
+      mainBall.resetForServe(this.paddle.x, this.paddle.top - mainBall.radius - 18, 0.85);
     } else {
-      // Sur l'écran titre, on anime une petite démo autonome discrète
-      this.ball.resetForServe(ARENA.width * 0.5, ARENA.height * 0.52, 0);
-      this.ball.launch(440, -1, 0.45);
+      mainBall.resetForServe(ARENA.width * 0.5, ARENA.height * 0.55, 0);
+      mainBall.launch(440, -1, 0.42);
     }
+    this.balls = [mainBall];
   }
 
   private startLoop(): void {
@@ -367,12 +527,11 @@ export class GameEngine {
   }
 
   private update(dt: number): void {
-    // Décroissance douce du screen shake même pendant un hitstop
     if (this.shakeIntensity > 0) {
       this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 38);
     }
 
-    if (this.phase === 'title') {
+    if (this.phase === 'title' || this.phase === 'shop' || this.phase === 'guide') {
       this.updateTitleDemo(dt);
       return;
     }
@@ -382,34 +541,59 @@ export class GameEngine {
       return;
     }
 
-    // Micro-freeze (40–60 ms) sur les Perfect Hits
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
       this.particles.update(dt * 0.25);
       return;
     }
 
+    if (this.bossIntroBannerTimer > 0) {
+      this.bossIntroBannerTimer = Math.max(0, this.bossIntroBannerTimer - dt);
+    }
+    if (this.playerInvulnTimer > 0) {
+      this.playerInvulnTimer = Math.max(0, this.playerInvulnTimer - dt);
+    }
+
+    // Séquence de célébration K.O. avant d'ouvrir le draft de reliques
+    if (this.koTransitionTimer > 0) {
+      this.koTransitionTimer -= dt;
+      this.particles.update(dt);
+      this.boss.update(dt, [], 0);
+      if (this.koTransitionTimer <= 0) {
+        this.finalizeRoomClear();
+      }
+      this.hudEmitTimer += dt;
+      if (this.hudEmitTimer >= 0.05) {
+        this.hudEmitTimer = 0;
+        this.emitHudSnapshot();
+      }
+      return;
+    }
+
     const inputState = this.input.poll(dt);
 
-    // 1. Déplacement raquette + parade/smash (150 ms)
+    // 1. Raquette + Parade / Smash
     this.paddle.update(dt, inputState);
     if (inputState.parryPressed) {
       const activated = this.paddle.tryActivateParry(this.modifiers.parryWindowBonusMs);
       this.input.consumeParry();
       if (activated) {
-        this.particles.emitRing(this.paddle.x, this.paddle.y, 44, PALETTE.orange, 0.16, 2);
+        this.particles.emitRing(this.paddle.x, this.paddle.y, 42, PALETTE.orange, 0.16, 2);
       } else {
         this.audio.playParryWhiff();
       }
     }
 
-    // 2. Compétence active (onde de choc) via Énergie de Rallye
+    // 2. Onde de Choc (renvoie TOUTES les balles + perce-brique + étourdit le boss)
     this.rally.update(dt);
     if (inputState.skillPressed) {
       this.input.consumeSkill();
       const spent = this.rally.consumeSkill(this.modifiers);
       if (spent > 0) {
-        const radius = ARENA.shockwaveMaxRadius + this.modifiers.shockwaveRadiusBonus;
+        const radius = Math.min(
+          ARENA.maxShockwaveRadius,
+          ARENA.shockwaveMaxRadius + this.modifiers.shockwaveRadiusBonus,
+        );
         const wave: ActiveShockwave = {
           x: this.paddle.x,
           y: this.paddle.y - 8,
@@ -417,29 +601,38 @@ export class GameEngine {
           maxRadius: radius,
           life: ARENA.shockwaveDuration,
           maxLife: ARENA.shockwaveDuration,
-          hasHitBall: false,
+          hitBallRefs: new Set(),
+          hitMinionIds: new Set(),
         };
         this.activeShockwaves.push(wave);
 
-        const immediateHit = Math.hypot(this.ball.x - wave.x, this.ball.y - wave.y) <= radius * 0.65;
+        const ballsHit = this.balls.filter(
+          (b) => !b.dead && Math.hypot(b.x - wave.x, b.y - wave.y) <= radius * 0.72,
+        ).length;
         this.events.emit('onSkillUsed', {
           energySpent: spent,
           remainingEnergy: this.rally.energy,
           x: wave.x,
           y: wave.y,
           radius,
-          hitBall: immediateHit,
+          ballsHit,
+          bricksHit: 0,
+          stunnedBoss: false,
         });
       }
     }
 
-    // 3. IA du boss en haut
-    this.boss.update(dt, this.ball);
+    // 3. Boss, sbires et multi-balles hostiles
+    const hostileCount = this.balls.filter((b) => !b.dead && b.kind === 'hostile').length;
+    const spawnHostile = this.boss.update(dt, this.balls, hostileCount);
+    if (spawnHostile) {
+      this.spawnHostileBall();
+    }
 
-    // 4. Simulation physique sous-échantillonnée
+    // 4. Simulation physique multi-balles
     const outcome = this.physics.step(
       dt,
-      this.ball,
+      this.balls,
       this.paddle,
       this.boss,
       this.rally,
@@ -447,24 +640,41 @@ export class GameEngine {
       this.modifiers,
       this.activeShockwaves,
       this.roomConfig.baseBallSpeed,
+      this.room,
     );
 
     if (outcome.scoreDelta > 0) {
       this.score += outcome.scoreDelta;
-      this.saveBestScore();
+      this.meta.recordBestScore(this.score);
     }
+    this.bricksBroken += outcome.bricksBroken;
+    this.minionsBroken += outcome.minionsBroken;
 
-    this.ball.recordTrailSample(this.rally.energyRatio);
+    // Nettoyage des balles sorties / alliées expirées
+    this.balls = this.balls.filter((b) => !b.dead);
+
+    for (const ball of this.balls) {
+      ball.recordTrailSample(this.rally.energyRatio);
+    }
     this.particles.update(dt);
 
-    // 5. Conséquences de salle
+    // 5. K.O. du boss !
     if (outcome.bossDefeated) {
-      this.handleRoomClear();
-    } else if (outcome.playerMissed) {
-      this.handlePlayerMiss();
+      this.handleBossKO();
+      return;
     }
 
-    // 6. Mise à jour HUD cadencée (~30 Hz) pour limiter les writes DOM
+    // 6. Perte de vie joueur (protégé par une brève invulnérabilité si multi-balles)
+    if (outcome.playerLostLife) {
+      this.handlePlayerMiss();
+    } else if (this.balls.length === 0) {
+      // Sécurité : si une balle alliée était seule et a disparu, on relance une principale
+      const replacement = new Ball('main');
+      replacement.resetForServe(this.paddle.x, this.paddle.top - replacement.radius - 18, 0.72);
+      this.balls.push(replacement);
+    }
+
+    // 7. Mise à jour HUD (~30 Hz)
     this.hudEmitTimer += dt;
     if (this.hudEmitTimer >= 0.032) {
       this.hudEmitTimer = 0;
@@ -473,76 +683,130 @@ export class GameEngine {
   }
 
   private updateTitleDemo(dt: number): void {
-    // Mouvement fluide de fond pour rendre l'écran titre vivant dès le chargement
-    const demoTargetX = this.ball.x;
-    this.paddle.x += (demoTargetX - this.paddle.x) * (1 - Math.exp(-8 * dt));
+    const demoBall = this.balls[0];
+    if (!demoBall) return;
+
+    this.paddle.x += (demoBall.x - this.paddle.x) * (1 - Math.exp(-7.5 * dt));
     const minX = ARENA.wallX + this.paddle.width * 0.5 + 8;
     const maxX = ARENA.width - ARENA.wallX - this.paddle.width * 0.5 - 8;
     this.paddle.x = Math.max(minX, Math.min(maxX, this.paddle.x));
 
-    this.boss.update(dt, this.ball);
+    this.boss.update(dt, this.balls, 0);
 
-    this.ball.x += this.ball.vx * dt;
-    this.ball.y += this.ball.vy * dt;
+    demoBall.x += demoBall.vx * dt;
+    demoBall.y += demoBall.vy * dt;
 
-    if (this.ball.x - this.ball.radius <= ARENA.wallX) {
-      this.ball.x = ARENA.wallX + this.ball.radius;
-      this.ball.vx = Math.abs(this.ball.vx);
-      this.particles.emitBurst(this.ball.x, this.ball.y, PALETTE.white, 4, { size: 3 });
-    } else if (this.ball.x + this.ball.radius >= ARENA.width - ARENA.wallX) {
-      this.ball.x = ARENA.width - ARENA.wallX - this.ball.radius;
-      this.ball.vx = -Math.abs(this.ball.vx);
-      this.particles.emitBurst(this.ball.x, this.ball.y, PALETTE.white, 4, { size: 3 });
+    if (demoBall.x - demoBall.radius <= ARENA.wallX) {
+      demoBall.x = ARENA.wallX + demoBall.radius;
+      demoBall.vx = Math.abs(demoBall.vx);
+      this.particles.emitBurst(demoBall.x, demoBall.y, PALETTE.white, 4, { size: 3 });
+    } else if (demoBall.x + demoBall.radius >= ARENA.width - ARENA.wallX) {
+      demoBall.x = ARENA.width - ARENA.wallX - demoBall.radius;
+      demoBall.vx = -Math.abs(demoBall.vx);
+      this.particles.emitBurst(demoBall.x, demoBall.y, PALETTE.white, 4, { size: 3 });
     }
 
-    if (this.ball.y - this.ball.radius <= this.boss.bottom && this.ball.vy < 0) {
-      this.ball.y = this.boss.bottom + this.ball.radius;
-      this.ball.vy = Math.abs(this.ball.vy);
+    if (demoBall.y - demoBall.radius <= this.boss.bottom && demoBall.vy < 0) {
+      demoBall.y = this.boss.bottom + demoBall.radius;
+      demoBall.vy = Math.abs(demoBall.vy);
       this.boss.shieldFlash = 0.16;
-      this.particles.emitBurst(this.ball.x, this.ball.y, PALETTE.cyan, 6, { size: 3.5 });
-    } else if (this.ball.y + this.ball.radius >= this.paddle.top && this.ball.vy > 0) {
-      this.ball.y = this.paddle.top - this.ball.radius;
-      this.ball.vy = -Math.abs(this.ball.vy);
+      this.particles.emitBurst(demoBall.x, demoBall.y, PALETTE.cyan, 6, { size: 3.5 });
+    } else if (demoBall.y + demoBall.radius >= this.paddle.top && demoBall.vy > 0) {
+      demoBall.y = this.paddle.top - demoBall.radius;
+      demoBall.vy = -Math.abs(demoBall.vy);
       this.paddle.triggerImpactRecoil(false);
-      this.particles.emitBurst(this.ball.x, this.ball.y, PALETTE.orange, 6, { size: 3.5 });
+      this.particles.emitBurst(demoBall.x, demoBall.y, PALETTE.orange, 6, { size: 3.5 });
     }
 
-    this.ball.recordTrailSample(0.45);
+    demoBall.recordTrailSample(0.42);
     this.particles.update(dt);
   }
 
   private handlePlayerMiss(): void {
+    if (this.playerInvulnTimer > 0) {
+      // Ne perd pas 2 PV coup sur coup pendant une salve multi-balles
+      if (this.balls.filter((b) => b.kind !== 'ally').length === 0) {
+        const replacement = new Ball('main');
+        replacement.resetForServe(this.paddle.x, this.paddle.top - replacement.radius - 18, 0.72);
+        this.balls.push(replacement);
+      }
+      return;
+    }
+
     this.playerHp = Math.max(0, this.playerHp - 1);
+    this.playerInvulnTimer = 0.9;
+    this.paddle.triggerHurtFlash();
     const { previousRally, previousMultiplier } = this.rally.resetComboOnPlayerHit();
     this.events.emit('onPlayerHit', {
       remainingHp: this.playerHp,
-      maxHp: ARENA.playerMaxHp,
+      maxHp: this.playerMaxHp,
       previousRally,
       previousMultiplier,
     });
 
     if (this.playerHp <= 0) {
-      this.saveBestScore();
-      this.phase = 'gameover';
-      this.emitHudSnapshot();
+      this.finishRunGameOver();
       return;
     }
 
-    this.ball.resetForServe(this.paddle.x, this.paddle.top - this.ball.radius - 18, 0.78);
+    // Purge les balles hostiles restantes et relance proprement une balle principale
+    this.balls = this.balls.filter((b) => b.kind === 'main' && !b.dead);
+    if (this.balls.length === 0) {
+      const replacement = new Ball('main');
+      replacement.resetForServe(this.paddle.x, this.paddle.top - replacement.radius - 18, 0.85);
+      this.balls.push(replacement);
+    }
     this.emitHudSnapshot();
   }
 
-  private handleRoomClear(): void {
+  private handleBossKO(): void {
+    this.roomsCleared += 1;
+    const roomShards = this.meta.calculateRoomClearShards(this.room);
+    const awarded = this.meta.awardShards(roomShards);
+    this.runShardsEarned += awarded;
     this.score += 250 * this.room;
-    this.saveBestScore();
+    this.meta.recordBestScore(this.score);
+
     this.events.emit('onRoomClear', {
       room: this.room,
       bossName: this.boss.name,
       score: this.score,
+      shardsEarned: awarded,
     });
-    this.relics.rollDraft();
-    this.phase = 'relic-draft';
+
+    this.koBannerText = `K.O. ! +${awarded} ◇`;
+    this.koTransitionTimer = 0.92;
     this.input.resetBuffers();
+    this.emitHudSnapshot();
+  }
+
+  private finalizeRoomClear(): void {
+    this.koBannerText = null;
+    this.relics.rollDraft(this.playerHp < this.playerMaxHp);
+    this.phase = 'relic-draft';
+    this.emitHudSnapshot();
+  }
+
+  private finishRunGameOver(): void {
+    const res = this.meta.recordRunEnd({
+      score: this.score,
+      roomsCleared: this.roomsCleared,
+      bricksBroken: this.bricksBroken,
+      minionsBroken: this.minionsBroken,
+      perfectHits: this.perfectCount,
+      runShardsAlreadyAwarded: this.runShardsEarned,
+    });
+
+    this.lastRunReward = {
+      roomsCleared: this.roomsCleared,
+      bricksBroken: this.bricksBroken,
+      minionsBroken: this.minionsBroken,
+      perfectHits: this.perfectCount,
+      shardsEarned: res.totalRunShards,
+      isNewBestScore: res.isNewBestScore,
+      isNewBestRoom: res.isNewBestRoom,
+    };
+    this.phase = 'gameover';
     this.emitHudSnapshot();
   }
 
@@ -554,11 +818,9 @@ export class GameEngine {
     const ctx = this.ctx;
     ctx.save();
 
-    // Fond global mat très sombre
     ctx.fillStyle = PALETTE.bg;
     ctx.fillRect(0, 0, this.viewWidth, this.viewHeight);
 
-    // Transformation vers l'arène logique 540×960 centrée + screen shake
     const shakeX = this.shakeIntensity > 0 ? (Math.random() * 2 - 1) * this.shakeIntensity : 0;
     const shakeY = this.shakeIntensity > 0 ? (Math.random() * 2 - 1) * this.shakeIntensity : 0;
     ctx.translate(this.arenaOffsetX + shakeX * this.arenaScale, this.arenaOffsetY + shakeY * this.arenaScale);
@@ -567,9 +829,20 @@ export class GameEngine {
     this.renderArenaBackground(ctx);
     this.renderShockwaves(ctx);
     this.boss.render(ctx, this.elapsedTime);
-    this.paddle.render(ctx, this.rally.energyRatio);
-    this.ball.render(ctx, this.rally.energyRatio, this.elapsedTime);
+
+    const shockwaveReady = this.phase === 'playing' && this.rally.canUseSkill(this.modifiers);
+    const shockwaveRadius = Math.min(
+      ARENA.maxShockwaveRadius,
+      ARENA.shockwaveMaxRadius + this.modifiers.shockwaveRadiusBonus,
+    );
+    this.paddle.render(ctx, this.rally.energyRatio, shockwaveReady, shockwaveRadius);
+
+    for (const ball of this.balls) {
+      ball.render(ctx, this.rally.energyRatio, this.elapsedTime);
+    }
+
     this.particles.render(ctx);
+    this.renderDiegeticHints(ctx);
 
     ctx.restore();
   }
@@ -579,7 +852,6 @@ export class GameEngine {
     const innerRight = ARENA.width - ARENA.wallX;
     const innerWidth = innerRight - innerLeft;
 
-    // 1. Grille géométrique subtile
     ctx.save();
     ctx.beginPath();
     ctx.rect(innerLeft, ARENA.goalTopY, innerWidth, ARENA.goalBottomY - ARENA.goalTopY);
@@ -599,7 +871,6 @@ export class GameEngine {
     }
     ctx.stroke();
 
-    // Ligne médiane et cercle central minimalistes
     const midY = (ARENA.goalTopY + ARENA.goalBottomY) * 0.5;
     ctx.strokeStyle = PALETTE.gridMajor;
     ctx.setLineDash([8, 10]);
@@ -613,32 +884,31 @@ export class GameEngine {
     ctx.arc(ARENA.width * 0.5, midY, 64, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Filigrane géant discret du multiplicateur au centre quand le rallye chauffe
-    if (this.phase === 'playing' && this.rally.rallyCount >= 3) {
+    // Filigrane discret du multiplicateur
+    if (this.phase === 'playing' && this.rally.rallyCount >= 3 && !this.koBannerText) {
       const heat = this.rally.energyRatio;
       ctx.save();
       ctx.font = '800 84px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = PALETTE.orange;
-      ctx.globalAlpha = 0.05 + heat * 0.09;
+      ctx.globalAlpha = 0.05 + heat * 0.08;
       ctx.fillText(`x${this.rally.multiplier.toFixed(1).replace(/\.0$/, '')}`, ARENA.width * 0.5, midY);
       ctx.restore();
     }
 
-    // Lueur orange subtile derrière la zone joueur quand l'onde de choc est prête
+    // Lueur orange subtile derrière la zone joueur quand l'Onde de Choc est prête
     const skillReady = this.rally.canUseSkill(this.modifiers);
     if (this.phase === 'playing' && skillReady) {
-      const g = ctx.createLinearGradient(0, ARENA.goalBottomY - 90, 0, ARENA.goalBottomY);
+      const g = ctx.createLinearGradient(0, ARENA.goalBottomY - 82, 0, ARENA.goalBottomY);
       g.addColorStop(0, 'rgba(249, 115, 22, 0)');
       g.addColorStop(1, 'rgba(249, 115, 22, 0.14)');
       ctx.fillStyle = g;
-      ctx.fillRect(innerLeft, ARENA.goalBottomY - 90, innerWidth, 90);
+      ctx.fillRect(innerLeft, ARENA.goalBottomY - 82, innerWidth, 82);
     }
 
     ctx.restore();
 
-    // 2. Murs latéraux cyber-épurés (s'illuminent légèrement selon la tension)
     const wallGlow = this.rally.energyRatio;
     ctx.save();
     ctx.strokeStyle = wallGlow > 0.65 ? 'rgba(249, 115, 22, 0.55)' : 'rgba(248, 250, 252, 0.22)';
@@ -650,7 +920,6 @@ export class GameEngine {
     ctx.lineTo(innerRight, ARENA.goalBottomY);
     ctx.stroke();
 
-    // Ligne de but joueur discrète en bas
     ctx.strokeStyle = 'rgba(248, 250, 252, 0.2)';
     ctx.lineWidth = 2;
     ctx.setLineDash([6, 8]);
@@ -660,6 +929,51 @@ export class GameEngine {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.restore();
+  }
+
+  private renderDiegeticHints(ctx: CanvasRenderingContext2D): void {
+    if (this.phase !== 'playing') return;
+
+    // Bannière discrète de début de salle présentant la mécanique du boss
+    if (this.bossIntroBannerTimer > 0 && !this.koBannerText) {
+      const alpha = Math.min(1, this.bossIntroBannerTimer * 1.4);
+      ctx.save();
+      ctx.globalAlpha = alpha * 0.92;
+      ctx.fillStyle = 'rgba(13, 15, 20, 0.78)';
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(48, 378, ARENA.width - 96, 52, 10);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.font = '800 13px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = PALETTE.cyan;
+      ctx.fillText(`${this.boss.name} · ${this.boss.subtitle.toUpperCase()}`, ARENA.width * 0.5, 398);
+
+      ctx.font = '600 11px Inter, system-ui, sans-serif';
+      ctx.fillStyle = PALETTE.whiteSoft;
+      ctx.fillText(this.boss.mechanicHint, ARENA.width * 0.5, 417);
+      ctx.restore();
+    }
+
+    // Mini rappel ultra-discret en salle 1 tant que le joueur n'a pas testé Parade/Onde
+    if (this.room === 1 && this.bossIntroBannerTimer <= 0 && !this.koBannerText) {
+      const hints: string[] = [];
+      if (!this.hintUsedParry) hints.push('ESPACE / CLIC G : PARADE (SMASH)');
+      if (!this.hintUsedShockwave && this.rally.canUseSkill(this.modifiers)) {
+        hints.push('SHIFT / CLIC D : ONDE (PERCE + ÉTOURDIT)');
+      }
+      if (hints.length > 0) {
+        ctx.save();
+        ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(249, 115, 22, 0.78)';
+        ctx.fillText(hints[0]!, ARENA.width * 0.5, ARENA.playerPaddleY - 122);
+        ctx.restore();
+      }
+    }
   }
 
   private renderShockwaves(ctx: CanvasRenderingContext2D): void {
@@ -714,12 +1028,20 @@ export class GameEngine {
       room: this.room,
       bossName: this.boss.name,
       bossSubtitle: this.boss.subtitle,
-      bossHp: this.boss.hp,
-      bossMaxHp: this.boss.maxHp,
+      bossMechanicHint: this.boss.mechanicHint,
+      bossArchetype: this.boss.archetype,
+      bossBricksAlive: this.boss.bricksAlive,
+      bossBricksTotal: this.boss.totalBricks,
+      bossMinionsAlive: this.boss.minionsAlive,
+      bossMultiBallCharge: this.boss.multiBallChargeRatio,
+      bossStunned: this.boss.stunTimer > 0,
+      activeBalls: this.balls.length,
       playerHp: this.playerHp,
-      playerMaxHp: ARENA.playerMaxHp,
+      playerMaxHp: this.playerMaxHp,
       score: this.score,
-      bestScore: this.bestScore,
+      bestScore: this.meta.bestScore,
+      shards: this.meta.shards,
+      runShardsEarned: this.runShardsEarned,
       rallyCount: this.rally.rallyCount,
       maxRally: this.rally.maxRally,
       multiplier: this.rally.multiplier,
@@ -731,29 +1053,18 @@ export class GameEngine {
       skillReady: this.rally.canUseSkill(this.modifiers),
       skillCooldownRatio: this.rally.skillCooldownRatio,
       perfectCount: this.perfectCount,
+      bricksBroken: this.bricksBroken,
+      minionsBroken: this.minionsBroken,
       relics: this.relics.summaries,
       draftOptions: this.relics.draftOptions,
+      metaUpgrades: this.meta.getUpgradeSnapshots(),
+      lastRunReward: this.lastRunReward,
       muted: this.audio.isMuted,
+      koBannerText: this.koBannerText,
+      returnPhaseFromGuide: this.returnPhaseFromSub === 'paused' ? 'paused' : 'title',
+      bestRoom: this.meta.bestRoom,
+      totalRuns: this.meta.totalRuns,
+      totalBosses: this.meta.totalBosses,
     });
-  }
-
-  private loadBestScore(): number {
-    try {
-      const raw = localStorage.getItem(BEST_SCORE_STORAGE_KEY);
-      const parsed = raw ? Number(raw) : 0;
-      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  private saveBestScore(): void {
-    if (this.score <= this.bestScore) return;
-    this.bestScore = this.score;
-    try {
-      localStorage.setItem(BEST_SCORE_STORAGE_KEY, String(this.bestScore));
-    } catch {
-      // Ignore les erreurs de stockage privé
-    }
   }
 }

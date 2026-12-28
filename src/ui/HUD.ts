@@ -1,4 +1,4 @@
-import type { HudSnapshot } from '../engine/types';
+import { ARENA, type HudSnapshot } from '../engine/types';
 
 export interface HudCallbacks {
   onPause: () => void;
@@ -8,17 +8,19 @@ export interface HudCallbacks {
 }
 
 /**
- * HUD minimaliste superposé à l'arène :
- * - En haut : nom du boss, PV boss, numéro de salle, pause & audio
- * - En bas : PV joueur (losanges), multiplicateur & jauge d'énergie de rallye,
- *   badges des reliques actives, et boutons tactiles dédiés pour Android.
+ * HUD épuré et borné :
+ * - En haut : salle, score, Éclats (◇), nom du boss, briques/sbires restants
+ * - Barre de reliques STRICTEMENT limitée à une seule ligne compacte (max 6 badges + « +N »)
+ *   pour ne jamais masquer l'arène de jeu !
+ * - En bas : PV (losanges), multiplicateur & jauge d'énergie, boutons d'action explicites
  */
 export class HUD {
   readonly element: HTMLElement;
   private readonly topRoomEl: HTMLElement;
   private readonly topBossEl: HTMLElement;
-  private readonly topHpEl: HTMLElement;
+  private readonly topStatusEl: HTMLElement;
   private readonly scoreEl: HTMLElement;
+  private readonly shardsEl: HTMLElement;
   private readonly muteBtn: HTMLButtonElement;
 
   private readonly hpTrackEl: HTMLElement;
@@ -30,6 +32,7 @@ export class HUD {
 
   private readonly parryBtn: HTMLButtonElement;
   private readonly skillBtn: HTMLButtonElement;
+  private readonly skillSubEl: HTMLElement;
 
   private lastHpKey = '';
   private lastRelicsKey = '';
@@ -44,10 +47,12 @@ export class HUD {
             <span class="hud-room" data-el="room">SALLE 01</span>
             <span class="hud-sep">/</span>
             <span class="hud-score" data-el="score">0000</span>
+            <span class="hud-sep">/</span>
+            <span class="hud-shards" data-el="shards">◇ 0</span>
           </div>
           <div class="hud-boss-line">
             <span class="hud-boss-name" data-el="boss">AEGIS-01</span>
-            <span class="hud-boss-hp" data-el="boss-hp">100 / 100</span>
+            <span class="hud-boss-status" data-el="boss-status">6/6 BRIQUES</span>
           </div>
         </div>
         <div class="hud-actions">
@@ -57,19 +62,19 @@ export class HUD {
       </header>
 
       <footer class="hud-bottom">
-        <div class="hud-relics" data-el="relics"></div>
+        <div class="hud-relics" data-el="relics" aria-label="Reliques actives"></div>
 
         <div class="hud-status-row">
           <div class="hud-hp-group">
-            <span class="hud-label">INTÉGRITÉ</span>
+            <span class="hud-label">PV</span>
             <div class="hud-hp-track" data-el="player-hp"></div>
           </div>
 
           <div class="hud-energy-group">
             <div class="hud-energy-meta">
-              <span class="hud-mult" data-el="mult">x1.0</span>
+              <span class="hud-mult" data-el="mult">x1</span>
               <span class="hud-rally" data-el="rally">00 HIT</span>
-              <span class="hud-energy-val" data-el="energy-val">40%</span>
+              <span class="hud-energy-val" data-el="energy-val">48%</span>
             </div>
             <div class="energy-bar">
               <div class="energy-fill" data-el="energy-fill"></div>
@@ -79,12 +84,12 @@ export class HUD {
 
         <div class="touch-controls">
           <button type="button" class="action-btn action-parry" data-el="btn-parry">
-            <span class="action-title">PARADE</span>
+            <span class="action-title">PARADE · SMASH</span>
             <span class="action-sub">ESPACE · CLIC G</span>
           </button>
           <button type="button" class="action-btn action-skill" data-el="btn-skill">
             <span class="action-title">ONDE DE CHOC</span>
-            <span class="action-sub">SHIFT · CLIC D</span>
+            <span class="action-sub" data-el="skill-sub">PERCE + ÉTOURDIT · SHIFT</span>
           </button>
         </div>
       </footer>
@@ -92,8 +97,9 @@ export class HUD {
 
     this.topRoomEl = this.q('[data-el="room"]');
     this.topBossEl = this.q('[data-el="boss"]');
-    this.topHpEl = this.q('[data-el="boss-hp"]');
+    this.topStatusEl = this.q('[data-el="boss-status"]');
     this.scoreEl = this.q('[data-el="score"]');
+    this.shardsEl = this.q('[data-el="shards"]');
     this.muteBtn = this.q('[data-el="mute"]') as HTMLButtonElement;
     const pauseBtn = this.q('[data-el="pause"]') as HTMLButtonElement;
 
@@ -106,6 +112,7 @@ export class HUD {
 
     this.parryBtn = this.q('[data-el="btn-parry"]') as HTMLButtonElement;
     this.skillBtn = this.q('[data-el="btn-skill"]') as HTMLButtonElement;
+    this.skillSubEl = this.q('[data-el="skill-sub"]');
 
     pauseBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -118,7 +125,6 @@ export class HUD {
       callbacks.onToggleMute();
     });
 
-    // `pointerdown` garantit une réactivité instantanée sur Android (zéro délai 300 ms)
     const bindInstant = (btn: HTMLButtonElement, fn: () => void): void => {
       btn.addEventListener('pointerdown', (e) => {
         e.preventDefault();
@@ -131,17 +137,30 @@ export class HUD {
   }
 
   update(snap: HudSnapshot): void {
-    const visible = snap.phase !== 'title';
+    const visible = snap.phase === 'playing' || snap.phase === 'paused' || snap.phase === 'relic-draft';
     this.element.classList.toggle('is-hidden', !visible);
 
-    this.topRoomEl.textContent = `SALLE ${String(snap.room).padStart(2, '0')}`;
+    this.topRoomEl.textContent = `S${String(snap.room).padStart(2, '0')}`;
     this.topBossEl.textContent = snap.bossName;
-    this.topHpEl.textContent = `${snap.bossHp} / ${snap.bossMaxHp}`;
     this.scoreEl.textContent = String(snap.score).padStart(4, '0');
+    this.shardsEl.textContent = `◇ ${snap.shards}`;
+
+    if (snap.koBannerText) {
+      this.topStatusEl.textContent = snap.koBannerText;
+      this.topStatusEl.classList.add('is-ko');
+    } else {
+      this.topStatusEl.classList.remove('is-ko');
+      const parts: string[] = [];
+      parts.push(`${snap.bossBricksAlive}/${snap.bossBricksTotal} MUR`);
+      if (snap.bossMinionsAlive > 0) parts.push(`${snap.bossMinionsAlive} SB.`);
+      if (snap.activeBalls > 1) parts.push(`${snap.activeBalls} BALLES`);
+      this.topStatusEl.textContent = parts.join(' · ');
+    }
+
     this.muteBtn.textContent = snap.muted ? 'OFF' : 'SFX';
     this.muteBtn.classList.toggle('is-muted', snap.muted);
 
-    // PV joueur (losanges minimalistes, reconstruits uniquement si changés)
+    // PV joueur (losanges)
     const hpKey = `${snap.playerHp}/${snap.playerMaxHp}`;
     if (hpKey !== this.lastHpKey) {
       this.lastHpKey = hpKey;
@@ -163,30 +182,35 @@ export class HUD {
     this.energyValEl.textContent = `${energyPct}%`;
     this.energyFillEl.classList.toggle('is-ready', snap.skillReady);
 
-    // Boutons d'action (desktop hint + boutons tactiles Android)
+    // Boutons d'action
     this.parryBtn.classList.toggle('is-active', snap.parryActive);
     this.parryBtn.classList.toggle('is-cooling', snap.parryReadyRatio < 0.99 && !snap.parryActive);
-    this.parryBtn.style.setProperty('--progress', `${Math.round(snap.parryReadyRatio * 100)}%`);
 
     this.skillBtn.classList.toggle('is-ready', snap.skillReady);
     this.skillBtn.disabled = !snap.skillReady;
-    const skillSub = this.skillBtn.querySelector('.action-sub');
-    if (skillSub) {
-      skillSub.textContent = snap.skillReady
-        ? `PRÊT (${snap.shockwaveCost} ÉN.) · SHIFT`
-        : `${Math.floor(snap.energy)}/${snap.shockwaveCost} ÉN.`;
-    }
+    this.skillSubEl.textContent = snap.skillReady
+      ? `PERCE + ÉTOURDIT (${snap.shockwaveCost} ÉN.)`
+      : `${Math.floor(snap.energy)}/${snap.shockwaveCost} ÉN. · SHIFT`;
 
-    // Reliques actives (mises à jour uniquement si la liste change)
-    const relicsKey = snap.relics.map((r) => r.id).join(',');
+    // Barre de reliques compacte sur UNE seule ligne, plafonnée
+    const relicsKey = snap.relics.map((r) => `${r.id}:${r.stacks}`).join(',');
     if (relicsKey !== this.lastRelicsKey) {
       this.lastRelicsKey = relicsKey;
       if (snap.relics.length === 0) {
         this.relicsEl.innerHTML = '';
       } else {
-        this.relicsEl.innerHTML = snap.relics
-          .map((r) => `<span class="relic-chip accent-${r.accent}">${r.name}</span>`)
-          .join('');
+        const shown = snap.relics.slice(0, ARENA.maxRelicHudSlots);
+        const overflow = snap.relics.length - shown.length;
+        const chips = shown.map(
+          (r) =>
+            `<span class="relic-chip accent-${r.accent}" title="${r.name} — ${r.description}">${r.shortCode}${
+              r.stacks > 1 ? `<sup>×${r.stacks}</sup>` : ''
+            }</span>`,
+        );
+        if (overflow > 0) {
+          chips.push(`<span class="relic-chip relic-overflow" title="Ouvre Pause pour voir toutes tes reliques">+${overflow}</span>`);
+        }
+        this.relicsEl.innerHTML = chips.join('');
       }
     }
   }

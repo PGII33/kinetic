@@ -1,36 +1,35 @@
 import type { Ball } from '../entities/Ball';
 import type { EnemyBoss } from '../entities/EnemyBoss';
 import type { Paddle } from '../entities/Paddle';
+import type { BrickState, MinionState } from './types';
 
 /**
  * Contrat strict du bus d'événements Kinetic.
- * Permet de brancher facilement des reliques, des effets visuels, l'audio
- * et les upgrades roguelite sans coupler la logique physique.
+ * Permet de brancher reliques, effets visuels, audio et progression sans coupler la physique.
  */
 export interface KineticEventMap {
-  /** Déclenché à chaque rebond de la balle sur la raquette du joueur. */
+  /** Déclenché à chaque rebond d'une balle sur la raquette du joueur. */
   onPaddleHit: {
     ball: Ball;
     paddle: Paddle;
-    impactFactor: number; // -1 (bord gauche) à +1 (bord droit)
+    impactFactor: number;
     paddleVelocity: number;
     spinApplied: number;
     isPerfect: boolean;
     speed: number;
   };
 
-  /** Déclenché lorsqu'un rebond survient dans la fenêtre de parade/smash (150 ms). */
+  /** Déclenché lorsqu'un rebond survient dans la fenêtre de parade/smash. */
   onPerfectHit: {
     ball: Ball;
     paddle: Paddle;
     impactFactor: number;
     previousSpin: number;
     speed: number;
-    bonusDamage: number;
     rallyCount: number;
   };
 
-  /** Déclenché à chaque rebond de la balle sur un mur latéral. */
+  /** Déclenché à chaque rebond sur un mur latéral. */
   onWallBounce: {
     ball: Ball;
     side: 'left' | 'right';
@@ -40,21 +39,55 @@ export interface KineticEventMap {
     rallyCount: number;
   };
 
-  /** Déclenché lorsqu'une balle frappe la zone de but ennemie ou son bouclier IA. */
-  onEnemyHit: {
+  /** Déclenché lorsqu'une balle frappe une brique du mur du boss. */
+  onBrickHit: {
     ball: Ball;
-    boss: EnemyBoss;
+    brick: BrickState;
     damage: number;
-    isShieldHit: boolean;
+    destroyed: boolean;
+    isExplosive: boolean;
     isPerfect: boolean;
     isShockwave: boolean;
-    remainingHp: number;
-    maxHp: number;
     x: number;
     y: number;
   };
 
-  /** Déclenché lorsqu'un palier de rallye est franchi (ex: 5, 10, 15...). */
+  /** Déclenché lorsqu'une balle ou une onde frappe une raquette sbire. */
+  onMinionHit: {
+    minion: MinionState;
+    damage: number;
+    destroyed: boolean;
+    x: number;
+    y: number;
+  };
+
+  /** Déclenché lorsqu'une balle rebondit sur la raquette principale du boss. */
+  onEnemyShieldHit: {
+    ball: Ball;
+    boss: EnemyBoss;
+    isPerfect: boolean;
+    isShockwave: boolean;
+    x: number;
+    y: number;
+  };
+
+  /** Déclenché lorsqu'une balle franchit la ligne de but ennemie : K.O. instantané ! */
+  onBossGoalKO: {
+    ball: Ball;
+    boss: EnemyBoss;
+    room: number;
+    x: number;
+    y: number;
+  };
+
+  /** Déclenché lorsqu'un boss envoie une balle hostile supplémentaire. */
+  onBossSpawnBall: {
+    boss: EnemyBoss;
+    x: number;
+    y: number;
+  };
+
+  /** Déclenché lorsqu'un palier de rallye est franchi (5, 10, 15...). */
   onRallyThreshold: {
     rallyCount: number;
     threshold: number;
@@ -62,7 +95,7 @@ export interface KineticEventMap {
     energy: number;
   };
 
-  /** Déclenché lorsque le joueur perd la balle et subit des dégâts. */
+  /** Déclenché lorsque le joueur perd une vie (balle principale ou hostile franchit son but). */
   onPlayerHit: {
     remainingHp: number;
     maxHp: number;
@@ -77,14 +110,17 @@ export interface KineticEventMap {
     x: number;
     y: number;
     radius: number;
-    hitBall: boolean;
+    ballsHit: number;
+    bricksHit: number;
+    stunnedBoss: boolean;
   };
 
-  /** Déclenché lorsque le boss de la salle est vaincu. */
+  /** Déclenché lorsque la salle est terminée. */
   onRoomClear: {
     room: number;
     bossName: string;
     score: number;
+    shardsEarned: number;
   };
 }
 
@@ -98,8 +134,7 @@ interface ListenerEntry {
 }
 
 /**
- * Bus d'événements léger et typé avec support de désabonnement par portée (`scope`),
- * pratique pour activer/réinitialiser des reliques roguelite entre les runs.
+ * Bus d'événements léger et typé avec support de désabonnement par portée (`scope`).
  */
 export class EventBus {
   private readonly listeners = new Map<KineticEventName, Set<ListenerEntry>>();
@@ -149,7 +184,6 @@ export class EventBus {
   emit<K extends KineticEventName>(event: K, payload: KineticEventMap[K]): void {
     const bucket = this.listeners.get(event);
     if (!bucket || bucket.size === 0) return;
-    // Copie défensive pour autoriser l'ajout/suppression pendant la diffusion
     for (const entry of [...bucket]) {
       if (entry.once) {
         bucket.delete(entry);

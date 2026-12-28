@@ -3,15 +3,15 @@ import type { EventBus } from '../engine/EventBus';
 
 /**
  * Gère le système d'énergie de rallye :
- * - Multiplicateur de tension progressif à chaque rebond sans but
- * - Jauge d'énergie (0–100) consommée par la compétence active (onde de choc)
+ * - Multiplicateur de tension plafonné (max 5.25x)
+ * - Jauge d'énergie (0–100) consommée par l'Onde de Choc (coût min 26)
  * - Émission de `onRallyThreshold` à chaque palier franchi
  */
 export class RallySystem {
   rallyCount = 0;
   maxRally = 0;
   multiplier = 1.0;
-  energy = 30;
+  energy = 42;
   readonly maxEnergy = 100;
 
   private lastThreshold = 0;
@@ -22,7 +22,7 @@ export class RallySystem {
   }
 
   getSkillCost(modifiers: RelicModifiers): number {
-    return Math.max(20, ARENA.shockwaveCost - modifiers.shockwaveCostDiscount);
+    return Math.max(ARENA.minShockwaveCost, ARENA.shockwaveCost - modifiers.shockwaveCostDiscount);
   }
 
   get skillCooldownRatio(): number {
@@ -38,7 +38,8 @@ export class RallySystem {
     this.rallyCount = 0;
     this.maxRally = 0;
     this.multiplier = 1.0;
-    this.energy = 40; // Démarre avec assez d'énergie pour tester l'onde de choc rapidement
+    // Démarre avec assez d'énergie pour tester l'Onde de Choc immédiatement !
+    this.energy = 48;
     this.lastThreshold = 0;
     this.skillCooldown = 0;
   }
@@ -65,7 +66,7 @@ export class RallySystem {
   registerBounce(
     events: EventBus,
     modifiers: RelicModifiers,
-    source: 'paddle' | 'perfect' | 'wall' | 'shield' | 'skill',
+    source: 'paddle' | 'perfect' | 'wall' | 'shield' | 'brick' | 'skill',
   ): void {
     this.rallyCount += 1;
     if (this.rallyCount > this.maxRally) {
@@ -74,18 +75,21 @@ export class RallySystem {
 
     const baseGain =
       source === 'perfect'
-        ? 22
+        ? 18
         : source === 'paddle'
-          ? 12
-          : source === 'shield'
+          ? 10
+          : source === 'brick'
             ? 8
-            : source === 'skill'
-              ? 0
-              : 6 + modifiers.wallEnergyBonus;
+            : source === 'shield'
+              ? 6
+              : source === 'skill'
+                ? 0
+                : 4 + Math.min(6, modifiers.wallEnergyBonus);
 
-    this.addEnergy(baseGain * modifiers.energyGainMultiplier);
+    const gainMult = Math.min(1.85, modifiers.energyGainMultiplier);
+    this.addEnergy(baseGain * gainMult);
 
-    const maxMult = 4.0 + modifiers.maxMultiplierBonus;
+    const maxMult = Math.min(ARENA.maxMultiplierCap, 3.5 + modifiers.maxMultiplierBonus);
     const step = Math.floor(this.rallyCount / 3) * 0.25;
     this.multiplier = Math.min(maxMult, Number((1 + step).toFixed(2)));
 

@@ -1,39 +1,138 @@
-import { ARENA, PALETTE, type ActiveRelicSummary, type RelicContext, type RelicDefinition, type RelicModifiers } from '../engine/types';
+import {
+  ARENA,
+  PALETTE,
+  type ActiveRelicSummary,
+  type DraftOption,
+  type RelicContext,
+  type RelicDefinition,
+  type RelicModifiers,
+} from '../engine/types';
 
-export function createDefaultModifiers(): RelicModifiers {
+export const REPAIR_DRAFT_ID = '__repair__';
+
+export function createDefaultModifiers(meta?: {
+  paddleWidthBonus: number;
+  parryWindowBonusMs: number;
+  energyGainBonus: number;
+  shockwaveRadiusBonus: number;
+  shockwaveCostDiscount: number;
+}): RelicModifiers {
   return {
-    playerWidthBonus: 0,
-    baseDamageBonus: 0,
-    perfectDamageMultiplier: 1,
-    energyGainMultiplier: 1,
-    shockwaveRadiusBonus: 0,
-    shockwaveCostDiscount: 0,
-    parryWindowBonusMs: 0,
+    playerWidthBonus: meta?.paddleWidthBonus ?? 0,
+    perfectBrickDamageBonus: 0,
+    shockwavePierceBonus: 0,
+    energyGainMultiplier: 1 + (meta?.energyGainBonus ?? 0),
+    shockwaveRadiusBonus: meta?.shockwaveRadiusBonus ?? 0,
+    shockwaveCostDiscount: meta?.shockwaveCostDiscount ?? 0,
+    shockwaveStunBonus: 0,
+    parryWindowBonusMs: meta?.parryWindowBonusMs ?? 0,
     wallEnergyBonus: 0,
     rallySpeedBonus: 0,
     maxMultiplierBonus: 0,
+    minionBonusDamage: 0,
+    allyBallOnPerfectChance: 0,
+    allyBallsPerTrigger: 0,
+    healEveryRooms: 0,
   };
 }
 
 /**
- * Catalogue de reliques roguelite branchées directement sur l'EventBus typé :
- * démontre concrètement la modularité des hooks demandés.
+ * Reliques roguelite équilibrées :
+ * - Aucun stacking infini (maxStacks 1 ou 2)
+ * - Aucune régénération absurde tous les 4 parfaits
+ * - Libellés 100% compréhensibles pour un joueur (zéro jargon technique)
  */
 const RELIC_POOL: ReadonlyArray<RelicDefinition> = [
   {
-    id: 'solar-edge',
-    name: 'Lame Solaire',
-    tag: 'SMASH',
-    hookLabel: 'onPerfectHit',
-    description: 'Perfect Hit +45% de dégâts et inflige 8 dégâts directs au boss.',
-    accent: 'orange',
-    apply: (ctx: RelicContext) => {
-      ctx.modifiers.perfectDamageMultiplier += 0.45;
-      return ctx.events.on(
+    id: 'double-echo',
+    name: 'Double Écho',
+    shortCode: '2×',
+    tag: 'MULTI-BALLE',
+    description:
+      'Chaque Onde de Choc ou 3e Parade Parfaite libère une balle alliée verte (sans perte de PV).',
+    accent: 'ally',
+    maxStacks: 2,
+    apply: (ctx: RelicContext, stack: number) => {
+      ctx.modifiers.allyBallsPerTrigger = Math.min(2, stack);
+      let perfectCounter = 0;
+      const u1 = ctx.events.on(
+        'onSkillUsed',
+        ({ x, y }) => {
+          ctx.spawnAllyBall(x, y - 22);
+        },
+        'relics',
+      );
+      const u2 = ctx.events.on(
         'onPerfectHit',
         ({ paddle }) => {
-          ctx.dealBonusBossDamage(8, 'LAME +8');
-          ctx.spawnFloatingText('SOLAR +8', paddle.x, paddle.y - 34, PALETTE.orange);
+          perfectCounter += 1;
+          const every = stack >= 2 ? 2 : 3;
+          if (perfectCounter % every === 0) {
+            if (ctx.spawnAllyBall(paddle.x, paddle.top - 22)) {
+              ctx.spawnFloatingText('+1 BALLE', paddle.x, paddle.y - 38, PALETTE.ally);
+            }
+          }
+        },
+        'relics',
+      );
+      return () => {
+        u1();
+        u2();
+      };
+    },
+  },
+  {
+    id: 'brick-breaker',
+    name: 'Lame Perce-Mur',
+    shortCode: 'PM',
+    tag: 'BRIQUES',
+    description:
+      'Tes Parades Parfaites infligent +1 dégât aux briques et percent la première brique détruite.',
+    accent: 'orange',
+    maxStacks: 2,
+    apply: (ctx: RelicContext) => {
+      ctx.modifiers.perfectBrickDamageBonus = Math.min(2, ctx.modifiers.perfectBrickDamageBonus + 1);
+      return () => {};
+    },
+  },
+  {
+    id: 'seismic-wave',
+    name: 'Onde Sismique',
+    shortCode: 'OS',
+    tag: 'ONDE',
+    description:
+      'Onde de Choc : +28 px de rayon, -6 ÉN. de coût et étourdit le boss +0.45 s plus longtemps.',
+    accent: 'orange',
+    maxStacks: 2,
+    apply: (ctx: RelicContext) => {
+      ctx.modifiers.shockwaveRadiusBonus = Math.min(
+        ARENA.maxShockwaveRadius - ARENA.shockwaveMaxRadius,
+        ctx.modifiers.shockwaveRadiusBonus + 28,
+      );
+      ctx.modifiers.shockwaveCostDiscount = Math.min(16, ctx.modifiers.shockwaveCostDiscount + 6);
+      ctx.modifiers.shockwaveStunBonus = Math.min(1.0, ctx.modifiers.shockwaveStunBonus + 0.45);
+      ctx.modifiers.shockwavePierceBonus = Math.min(1, ctx.modifiers.shockwavePierceBonus + 1);
+      return () => {};
+    },
+  },
+  {
+    id: 'minion-hunter',
+    name: 'Chasse-Sbires',
+    shortCode: 'CS',
+    tag: 'SBIRES',
+    description:
+      '+1 dégât contre les raquettes sbires. Détruire un sbire rend +22 Énergie.',
+    accent: 'cyan',
+    maxStacks: 1,
+    apply: (ctx: RelicContext) => {
+      ctx.modifiers.minionBonusDamage = 1;
+      return ctx.events.on(
+        'onMinionHit',
+        ({ destroyed, x, y }) => {
+          if (destroyed) {
+            ctx.addEnergy(22);
+            ctx.spawnFloatingText('+22 ÉN.', x, y - 16, PALETTE.cyan);
+          }
         },
         'relics',
       );
@@ -42,41 +141,23 @@ const RELIC_POOL: ReadonlyArray<RelicDefinition> = [
   {
     id: 'ricochet-coil',
     name: 'Bobine Ricochet',
+    shortCode: 'BR',
     tag: 'RALLYE',
-    hookLabel: 'onWallBounce',
-    description: '+6 énergie par rebond mural et 1 rebond sur 3 inflige 6 dégâts.',
+    description:
+      '+4 Énergie par rebond mural. Tous les 4 rebonds, fissure une brique du boss (1 dégât).',
     accent: 'orange',
-    apply: (ctx: RelicContext) => {
-      ctx.modifiers.wallEnergyBonus += 6;
+    maxStacks: 2,
+    apply: (ctx: RelicContext, stack: number) => {
+      ctx.modifiers.wallEnergyBonus = Math.min(6, ctx.modifiers.wallEnergyBonus + 3);
       let bounces = 0;
+      const threshold = stack >= 2 ? 3 : 4;
       return ctx.events.on(
         'onWallBounce',
-        ({ x, y }) => {
+        () => {
           bounces += 1;
-          if (bounces % 3 === 0) {
-            ctx.dealBonusBossDamage(6, 'ARC +6');
-            ctx.spawnFloatingText('ARC +6', x < ARENA.width * 0.5 ? x + 46 : x - 46, y, PALETTE.orange);
+          if (bounces % threshold === 0) {
+            ctx.damageNearestBrick(1, 'ARC');
           }
-        },
-        'relics',
-      );
-    },
-  },
-  {
-    id: 'cyan-overload',
-    name: 'Surcharge Cyan',
-    tag: 'PALIER',
-    hookLabel: 'onRallyThreshold',
-    description: 'À chaque palier de rallye : +28 énergie, +1.0 mult max et 10 dégâts.',
-    accent: 'cyan',
-    apply: (ctx: RelicContext) => {
-      ctx.modifiers.maxMultiplierBonus += 1.0;
-      return ctx.events.on(
-        'onRallyThreshold',
-        ({ threshold }) => {
-          ctx.addEnergy(28);
-          ctx.dealBonusBossDamage(10, `PALIER ${threshold}`);
-          ctx.pulseScreen(0.18, PALETTE.cyan);
         },
         'relics',
       );
@@ -84,61 +165,64 @@ const RELIC_POOL: ReadonlyArray<RelicDefinition> = [
   },
   {
     id: 'wide-vector',
-    name: 'Vecteur Large',
+    name: 'Vecteur Stable',
+    shortCode: 'VS',
     tag: 'CONTRÔLE',
-    hookLabel: 'onPaddleHit',
-    description: 'Raquette +28 px et fenêtre de parade +45 ms. +4 énergie par renvoi.',
+    description:
+      'Raquette +18 px (plafonnée à 168 px) et fenêtre de parade +20 ms.',
     accent: 'white',
+    maxStacks: 2,
     apply: (ctx: RelicContext) => {
-      ctx.modifiers.playerWidthBonus += 28;
-      ctx.modifiers.parryWindowBonusMs += 45;
-      return ctx.events.on(
-        'onPaddleHit',
-        () => {
-          ctx.addEnergy(4);
-        },
-        'relics',
+      ctx.modifiers.playerWidthBonus = Math.min(
+        ARENA.maxPlayerPaddleWidth - ARENA.basePlayerPaddleWidth,
+        ctx.modifiers.playerWidthBonus + 18,
       );
+      ctx.modifiers.parryWindowBonusMs = Math.min(
+        ARENA.maxParryWindowMs - ARENA.parryWindowMs,
+        ctx.modifiers.parryWindowBonusMs + 20,
+      );
+      return () => {};
     },
   },
   {
-    id: 'phase-breaker',
-    name: 'Brise-Phase',
-    tag: 'BOSS',
-    hookLabel: 'onEnemyHit',
-    description: '+6 dégâts de base et chaque but boss régénère +12 énergie.',
+    id: 'cyan-overload',
+    name: 'Surcharge',
+    shortCode: 'SC',
+    tag: 'ÉNERGIE',
+    description:
+      'À chaque palier de 5 rebonds : +18 Énergie et +0.75 au multiplicateur de score max.',
     accent: 'cyan',
+    maxStacks: 1,
     apply: (ctx: RelicContext) => {
-      ctx.modifiers.baseDamageBonus += 6;
+      ctx.modifiers.maxMultiplierBonus = Math.min(1.75, ctx.modifiers.maxMultiplierBonus + 0.75);
       return ctx.events.on(
-        'onEnemyHit',
-        ({ isShieldHit }) => {
-          if (!isShieldHit) {
-            ctx.addEnergy(12);
-          }
+        'onRallyThreshold',
+        () => {
+          ctx.addEnergy(18);
+          ctx.pulseScreen(0.14, PALETTE.cyan);
         },
         'relics',
       );
     },
   },
   {
-    id: 'pulse-core',
-    name: 'Cœur Pulsatif',
-    tag: 'ONDE',
-    hookLabel: 'onPerfectHit',
-    description: 'Onde de choc -10 énergie, rayon +65 px. Perfect Hit restaure +1 PV tous les 4.',
-    accent: 'orange',
+    id: 'suture-module',
+    name: 'Module Suture',
+    shortCode: 'SU',
+    tag: 'SURVIE',
+    description:
+      'Répare automatiquement +1 PV toutes les 2 salles franchies (sans dépasser tes PV max).',
+    accent: 'ally',
+    maxStacks: 1,
     apply: (ctx: RelicContext) => {
-      ctx.modifiers.shockwaveCostDiscount += 10;
-      ctx.modifiers.shockwaveRadiusBonus += 65;
-      let count = 0;
+      ctx.modifiers.healEveryRooms = 2;
+      let cleared = 0;
       return ctx.events.on(
-        'onPerfectHit',
-        ({ paddle }) => {
-          count += 1;
-          if (count % 4 === 0) {
+        'onRoomClear',
+        () => {
+          cleared += 1;
+          if (cleared % 2 === 0) {
             ctx.healPlayer(1);
-            ctx.spawnFloatingText('+1 PV', paddle.x, paddle.y - 42, PALETTE.cyan);
           }
         },
         'relics',
@@ -148,53 +232,57 @@ const RELIC_POOL: ReadonlyArray<RelicDefinition> = [
 ];
 
 /**
- * Gère les reliques actives et la sélection entre deux salles.
+ * Gère les reliques actives avec cumul plafonné (`maxStacks`) et draft entre salles.
  */
 export class RelicSystem {
-  private readonly activeRelics: RelicDefinition[] = [];
-  private readonly cleanups: Array<() => void> = [];
-  private currentDraft: RelicDefinition[] = [];
+  private readonly ownedStacks = new Map<string, number>();
+  private readonly cleanups = new Map<string, () => void>();
+  private currentDraft: DraftOption[] = [];
 
-  get summaries(): ActiveRelicSummary[] {
-    return this.activeRelics.map((r) => ({
-      id: r.id,
-      name: r.name,
-      tag: r.tag,
-      accent: r.accent,
-    }));
+  get totalStacksCount(): number {
+    let total = 0;
+    for (const v of this.ownedStacks.values()) total += v;
+    return total;
   }
 
-  get draftOptions(): Array<{
-    id: string;
-    name: string;
-    tag: string;
-    hookLabel: string;
-    description: string;
-    accent: 'orange' | 'cyan' | 'white';
-  }> {
-    return this.currentDraft.map((r) => ({
-      id: r.id,
-      name: r.name,
-      tag: r.tag,
-      hookLabel: r.hookLabel,
-      description: r.description,
-      accent: r.accent,
-    }));
+  get summaries(): ActiveRelicSummary[] {
+    const list: ActiveRelicSummary[] = [];
+    for (const def of RELIC_POOL) {
+      const stacks = this.ownedStacks.get(def.id) ?? 0;
+      if (stacks <= 0) continue;
+      list.push({
+        id: def.id,
+        name: def.name,
+        shortCode: def.shortCode,
+        tag: def.tag,
+        description: def.description,
+        accent: def.accent,
+        stacks,
+        maxStacks: def.maxStacks,
+      });
+    }
+    return list;
+  }
+
+  get draftOptions(): DraftOption[] {
+    return this.currentDraft;
   }
 
   reset(): void {
-    for (const fn of this.cleanups) fn();
-    this.cleanups.length = 0;
-    this.activeRelics.length = 0;
+    for (const fn of this.cleanups.values()) fn();
+    this.cleanups.clear();
+    this.ownedStacks.clear();
     this.currentDraft = [];
   }
 
-  rollDraft(): void {
-    const ownedIds = new Set(this.activeRelics.map((r) => r.id));
-    const available = RELIC_POOL.filter((r) => !ownedIds.has(r.id));
-    const pool = available.length >= 3 ? [...available] : [...RELIC_POOL];
+  rollDraft(playerDamaged: boolean): void {
+    const available = RELIC_POOL.filter((def) => {
+      const current = this.ownedStacks.get(def.id) ?? 0;
+      return current < def.maxStacks;
+    });
 
     // Mélange Fisher-Yates
+    const pool = [...available];
     for (let i = pool.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       const tmp = pool[i];
@@ -205,15 +293,75 @@ export class RelicSystem {
       }
     }
 
-    this.currentDraft = pool.slice(0, 3);
+    const pickedCount = playerDamaged ? 2 : 3;
+    const options: DraftOption[] = pool.slice(0, pickedCount).map((def) => ({
+      id: def.id,
+      name: def.name,
+      shortCode: def.shortCode,
+      tag: def.tag,
+      description: def.description,
+      accent: def.accent,
+      currentStacks: this.ownedStacks.get(def.id) ?? 0,
+      maxStacks: def.maxStacks,
+    }));
+
+    // Offre un choix tactique clair quand le joueur est blessé : Réparer +1 PV au lieu d'un bonus
+    if (playerDamaged) {
+      options.push({
+        id: REPAIR_DRAFT_ID,
+        name: 'Réparation',
+        shortCode: '+PV',
+        tag: 'SOIN',
+        description: 'Restaure immédiatement +1 PV perdu avant la prochaine salle.',
+        accent: 'ally',
+        currentStacks: 0,
+        maxStacks: 1,
+        isRepair: true,
+      });
+    }
+
+    // Cas très rare où toutes les reliques sont au maximum : offre une recharge complète
+    if (options.length === 0) {
+      options.push({
+        id: REPAIR_DRAFT_ID,
+        name: 'Réparation & Charge',
+        shortCode: 'MAX',
+        tag: 'BONUS',
+        description: 'Toutes les reliques sont au max ! +1 PV et Énergie à 100%.',
+        accent: 'ally',
+        currentStacks: 0,
+        maxStacks: 1,
+        isRepair: true,
+      });
+    }
+
+    this.currentDraft = options;
   }
 
   pickRelic(id: string, ctx: RelicContext): boolean {
-    const chosen = this.currentDraft.find((r) => r.id === id);
-    if (!chosen) return false;
-    const cleanup = chosen.apply(ctx);
-    this.cleanups.push(cleanup);
-    this.activeRelics.push(chosen);
+    const option = this.currentDraft.find((o) => o.id === id);
+    if (!option) return false;
+
+    if (id === REPAIR_DRAFT_ID) {
+      ctx.healPlayer(1);
+      ctx.addEnergy(50);
+      this.currentDraft = [];
+      return true;
+    }
+
+    const def = RELIC_POOL.find((r) => r.id === id);
+    if (!def) return false;
+    const prevStack = this.ownedStacks.get(def.id) ?? 0;
+    if (prevStack >= def.maxStacks) return false;
+    const nextStack = prevStack + 1;
+
+    // Remplace proprement le listener précédent pour éviter les doublons de stacks
+    const oldCleanup = this.cleanups.get(def.id);
+    if (oldCleanup) oldCleanup();
+
+    const newCleanup = def.apply(ctx, nextStack);
+    this.cleanups.set(def.id, newCleanup);
+    this.ownedStacks.set(def.id, nextStack);
     this.currentDraft = [];
     return true;
   }

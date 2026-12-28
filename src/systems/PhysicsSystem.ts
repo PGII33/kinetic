@@ -1,4 +1,4 @@
-import { ARENA, type RelicModifiers } from '../engine/types';
+import { ARENA, type BrickState, type RelicModifiers } from '../engine/types';
 import type { EventBus } from '../engine/EventBus';
 import type { Ball } from '../entities/Ball';
 import type { Paddle } from '../entities/Paddle';
@@ -12,30 +12,35 @@ export interface ActiveShockwave {
   maxRadius: number;
   life: number;
   maxLife: number;
-  hasHitBall: boolean;
+  hitBallRefs: Set<Ball>;
+  hitMinionIds: Set<number>;
 }
 
 export interface PhysicsOutcome {
   perfectHitTriggered: boolean;
-  playerMissed: boolean;
+  playerLostLife: boolean;
   bossDefeated: boolean;
   scoreDelta: number;
+  bricksBroken: number;
+  minionsBroken: number;
+  koBall: Ball | null;
 }
 
 /**
- * Système physique sous-échantillonné (sub-stepping) :
- * - Aucun tunneling même à très haute vitesse de rallye
- * - Angle de rebond calculé selon la position d'impact sur la raquette (-1 à +1)
- * - Courbe latérale (spin) proportionnelle à la vélocité horizontale de la raquette
- * - Annulation de la courbe adverse + boost vitesse/dégâts sur Perfect Hit
+ * Système physique multi-balles sous-échantillonné (sub-stepping) :
+ * - Aucun tunneling même à très haute vitesse
+ * - Collisions cercle-AABB précises sur le mur de briques cassables
+ * - Perforation de briques sur balles chargées par Onde de Choc / Perfect Hit
+ * - Collisions sur les raquettes sbires (avec PV et étourdissement)
+ * - BUT ENNEMI (ligne supérieure) = K.O. INSTANTANÉ du boss !
  */
 export class PhysicsSystem {
-  private readonly maxBounceAngleRad = 1.06; // ~61° max depuis la verticale
-  private readonly maxSpin = 1.95;
+  private readonly maxBounceAngleRad = 1.04;
+  private readonly maxSpin = 1.9;
 
   step(
     dt: number,
-    ball: Ball,
+    balls: Ball[],
     paddle: Paddle,
     boss: EnemyBoss,
     rally: RallySystem,
@@ -43,28 +48,19 @@ export class PhysicsSystem {
     modifiers: RelicModifiers,
     activeShockwaves: ActiveShockwave[],
     roomBaseSpeed: number,
+    room: number,
   ): PhysicsOutcome {
     const outcome: PhysicsOutcome = {
       perfectHitTriggered: false,
-      playerMissed: false,
+      playerLostLife: false,
       bossDefeated: false,
       scoreDelta: 0,
+      bricksBroken: 0,
+      minionsBroken: 0,
+      koBall: null,
     };
 
-    ball.updateTimers(dt);
-
-    // Service en cours : la balle reste ancrée au-dessus de la raquette ou au centre
-    if (ball.serveTimer > 0) {
-      ball.serveTimer = Math.max(0, ball.serveTimer - dt);
-      ball.x = paddle.x;
-      ball.y = paddle.top - ball.radius - 18;
-      if (ball.serveTimer === 0) {
-        ball.launch(roomBaseSpeed, -1, 0.36);
-      }
-      return outcome;
-    }
-
-    // 1. Mise à jour des ondes de choc actives (compétence joueur)
+    // 1. Mise à jour des ondes de choc actives (touchent TOUTES les balles dans le dôme)
     for (let i = activeShockwaves.length - 1; i >= 0; i--) {
       const wave = activeShockwaves[i];
       if (!wave) continue;
@@ -74,253 +70,428 @@ export class PhysicsSystem {
         continue;
       }
       const progress = 1 - wave.life / wave.maxLife;
-      const eased = 1 - Math.pow(1 - progress, 2.6);
+      const eased = 1 - Math.pow(1 - progress, 2.5);
       wave.radius = 22 + (wave.maxRadius - 22) * eased;
 
-      if (!wave.hasHitBall) {
+      for (const ball of balls) {
+        if (ball.dead || ball.serveTimer > 0 || wave.hitBallRefs.has(ball)) continue;
         const dist = Math.hypot(ball.x - wave.x, ball.y - wave.y);
         if (dist <= wave.radius + ball.radius) {
-          wave.hasHitBall = true;
-          this.applyShockwaveToBall(ball, boss, rally, events, modifiers, wave);
+          wave.hitBallRefs.add(ball);
+          this.applyShockwaveToBall(ball, boss, rally, events, modifiers, roomBaseSpeed);
           outcome.scoreDelta += Math.round(35 * rally.multiplier);
+        }
+      }
+
+      // Les sbires proches (rare si très bas) peuvent aussi prendre 1 dégât
+      for (const minion of boss.minions) {
+        if (minion.hp <= 0 || wave.hitMinionIds.has(minion.id)) continue;
+        const dist = Math.hypot(minion.x - wave.x, minion.y - wave.y);
+        if (dist <= wave.radius + minion.width * 0.45) {
+          wave.hitMinionIds.add(minion.id);
+          const destroyed = boss.damageMinion(minion, 1 + modifiers.minionBonusDamage);
+          minion.stunTimer = Math.max(minion.stunTimer, 1.4);
+          if (destroyed) outcome.minionsBroken += 1;
+          events.emit('onMinionHit', {
+            minion,
+            damage: 1 + modifiers.minionBonusDamage,
+            destroyed,
+            x: minion.x,
+            y: minion.y,
+          });
         }
       }
     }
 
-    // 2. Sous-échantillonnage physique pour éviter toute traversée à haute vitesse
-    const subSteps = Math.max(2, Math.min(8, Math.ceil((ball.speed * dt) / 7)));
-    const subDt = dt / subSteps;
+    // 2. Simulation de chaque balle
+    for (const ball of balls) {
+      if (ball.dead) continue;
+      ball.updateTimers(dt);
 
-    for (let s = 0; s < subSteps; s++) {
-      // Effet de courbe (spin / accélération latérale perpendiculaire à la vitesse)
-      if (Math.abs(ball.spin) > 0.01) {
-        const speedBefore = ball.speed;
-        const accelX = ball.spin * 460;
-        ball.vx += accelX * subDt;
-        // Préserve la vitesse totale pour que le spin courbe sans freiner/accélérer artificiellement
-        const newSpeed = Math.hypot(ball.vx, ball.vy);
-        if (newSpeed > 1) {
-          const ratio = speedBefore / newSpeed;
-          ball.vx *= ratio;
-          ball.vy *= ratio;
+      if (ball.serveTimer > 0) {
+        ball.serveTimer = Math.max(0, ball.serveTimer - dt);
+        ball.x = paddle.x;
+        ball.y = paddle.top - ball.radius - 18;
+        if (ball.serveTimer === 0) {
+          ball.launch(roomBaseSpeed, -1, 0.34);
         }
-        // Évite les trajectoires quasi-horizontales infinies
-        const minVy = speedBefore * 0.42;
-        if (Math.abs(ball.vy) < minVy) {
-          ball.vy = (Math.sign(ball.vy) || -1) * minVy;
-          ball.vx = Math.sign(ball.vx) * Math.sqrt(Math.max(0, speedBefore * speedBefore - minVy * minVy));
-        }
-        ball.spin *= Math.exp(-0.38 * subDt);
+        continue;
       }
 
-      ball.x += ball.vx * subDt;
-      ball.y += ball.vy * subDt;
+      const subSteps = Math.max(2, Math.min(8, Math.ceil((ball.speed * dt) / 7)));
+      const subDt = dt / subSteps;
 
-      // Murs latéraux
-      if (ball.x - ball.radius <= ARENA.wallX) {
-        ball.x = ARENA.wallX + ball.radius;
-        ball.vx = Math.abs(ball.vx);
-        ball.spin *= 0.85;
-        rally.registerBounce(events, modifiers, 'wall');
-        events.emit('onWallBounce', {
-          ball,
-          side: 'left',
-          x: ball.x - ball.radius,
-          y: ball.y,
-          speed: ball.speed,
-          rallyCount: rally.rallyCount,
-        });
-      } else if (ball.x + ball.radius >= ARENA.width - ARENA.wallX) {
-        ball.x = ARENA.width - ARENA.wallX - ball.radius;
-        ball.vx = -Math.abs(ball.vx);
-        ball.spin *= 0.85;
-        rally.registerBounce(events, modifiers, 'wall');
-        events.emit('onWallBounce', {
-          ball,
-          side: 'right',
-          x: ball.x + ball.radius,
-          y: ball.y,
-          speed: ball.speed,
-          rallyCount: rally.rallyCount,
-        });
-      }
+      for (let s = 0; s < subSteps; s++) {
+        if (ball.dead || outcome.bossDefeated) break;
 
-      // Collision avec la raquette joueur (balle descendante)
-      if (
-        ball.vy > 0 &&
-        ball.y + ball.radius >= paddle.top &&
-        ball.y - ball.radius <= paddle.bottom + 8 &&
-        ball.x + ball.radius >= paddle.left - 3 &&
-        ball.x - ball.radius <= paddle.right + 3
-      ) {
-        ball.y = paddle.top - ball.radius - 0.5;
-        const impactFactor = Math.max(-1, Math.min(1, (ball.x - paddle.x) / (paddle.width * 0.5)));
-        const isPerfect = paddle.isParryActive;
-        const previousSpin = ball.spin;
-
-        // Angle guidé par la position d'impact (-1 à +1)
-        const angle = impactFactor * this.maxBounceAngleRad;
-
-        // Vitesse progressive selon la tension du rallye et le Perfect Hit
-        const rallySpeed = roomBaseSpeed + Math.min(460, rally.rallyCount * (18 + modifiers.rallySpeedBonus));
-        let nextSpeed = Math.max(ball.speed * 1.035, rallySpeed);
-
-        let spinApplied = 0;
-        if (isPerfect) {
-          // Perfect Hit : annule la courbe adverse + smash beaucoup plus rapide et puissant
-          ball.spin = 0;
-          ball.isPerfectCharged = true;
-          nextSpeed = Math.min(ARENA.maxBallSpeed, nextSpeed * 1.24 + 90);
-          outcome.perfectHitTriggered = true;
-          outcome.scoreDelta += Math.round(90 * rally.multiplier);
-        } else {
-          // Spin proportionnel à la vélocité horizontale de la raquette à l'impact
-          ball.isPerfectCharged = false;
-          ball.isShockwaveCharged = false;
-          const paddleSpin = (paddle.vx / 620) * 1.35;
-          spinApplied = Math.max(-this.maxSpin, Math.min(this.maxSpin, paddleSpin));
-          ball.spin = spinApplied;
-          outcome.scoreDelta += Math.round(20 * rally.multiplier);
+        // Effet de courbe (spin)
+        if (Math.abs(ball.spin) > 0.01) {
+          const speedBefore = ball.speed;
+          const accelX = ball.spin * 450;
+          ball.vx += accelX * subDt;
+          const newSpeed = Math.hypot(ball.vx, ball.vy);
+          if (newSpeed > 1) {
+            const ratio = speedBefore / newSpeed;
+            ball.vx *= ratio;
+            ball.vy *= ratio;
+          }
+          const minVy = speedBefore * 0.42;
+          if (Math.abs(ball.vy) < minVy) {
+            ball.vy = (Math.sign(ball.vy) || -1) * minVy;
+            ball.vx =
+              Math.sign(ball.vx) * Math.sqrt(Math.max(0, speedBefore * speedBefore - minVy * minVy));
+          }
+          ball.spin *= Math.exp(-0.38 * subDt);
         }
 
-        ball.setVelocityFromAngle(nextSpeed, angle, -1);
-        paddle.triggerImpactRecoil(isPerfect);
-        rally.registerBounce(events, modifiers, isPerfect ? 'perfect' : 'paddle');
+        ball.x += ball.vx * subDt;
+        ball.y += ball.vy * subDt;
 
-        events.emit('onPaddleHit', {
-          ball,
-          paddle,
-          impactFactor,
-          paddleVelocity: paddle.vx,
-          spinApplied,
-          isPerfect,
-          speed: ball.speed,
-        });
-
-        if (isPerfect) {
-          events.emit('onPerfectHit', {
+        // Murs latéraux
+        if (ball.x - ball.radius <= ARENA.wallX) {
+          ball.x = ARENA.wallX + ball.radius;
+          ball.vx = Math.abs(ball.vx);
+          ball.spin *= 0.85;
+          rally.registerBounce(events, modifiers, 'wall');
+          events.emit('onWallBounce', {
             ball,
-            paddle,
-            impactFactor,
-            previousSpin,
+            side: 'left',
+            x: ball.x - ball.radius,
+            y: ball.y,
             speed: ball.speed,
-            bonusDamage: Math.round(14 * modifiers.perfectDamageMultiplier),
+            rallyCount: rally.rallyCount,
+          });
+        } else if (ball.x + ball.radius >= ARENA.width - ARENA.wallX) {
+          ball.x = ARENA.width - ARENA.wallX - ball.radius;
+          ball.vx = -Math.abs(ball.vx);
+          ball.spin *= 0.85;
+          rally.registerBounce(events, modifiers, 'wall');
+          events.emit('onWallBounce', {
+            ball,
+            side: 'right',
+            x: ball.x + ball.radius,
+            y: ball.y,
+            speed: ball.speed,
             rallyCount: rally.rallyCount,
           });
         }
-        break;
-      }
 
-      // Collision avec le bouclier / raquette IA du boss (balle montante)
-      if (
-        ball.vy < 0 &&
-        ball.y - ball.radius <= boss.bottom &&
-        ball.y + ball.radius >= boss.top - 6 &&
-        ball.x + ball.radius >= boss.left - 2 &&
-        ball.x - ball.radius <= boss.right + 2
-      ) {
-        ball.y = boss.bottom + ball.radius + 0.5;
-        const impactFactor = Math.max(-1, Math.min(1, (ball.x - boss.x) / (boss.width * 0.5)));
-        const angle = impactFactor * 0.92;
-        const enemySpin = Math.max(
-          -this.maxSpin,
-          Math.min(this.maxSpin, (boss.vx / 480) * boss.enemySpinFactor),
-        );
+        // Collision raquette joueur
+        if (
+          ball.vy > 0 &&
+          ball.y + ball.radius >= paddle.top &&
+          ball.y - ball.radius <= paddle.bottom + 8 &&
+          ball.x + ball.radius >= paddle.left - 3 &&
+          ball.x - ball.radius <= paddle.right + 3
+        ) {
+          ball.y = paddle.top - ball.radius - 0.5;
+          const impactFactor = Math.max(-1, Math.min(1, (ball.x - paddle.x) / (paddle.width * 0.5)));
+          const isPerfect = paddle.isParryActive;
+          const previousSpin = ball.spin;
+          const angle = impactFactor * this.maxBounceAngleRad;
 
-        const wasPerfect = ball.isPerfectCharged;
-        const wasShockwave = ball.isShockwaveCharged;
-        const chipDamage =
-          wasPerfect || wasShockwave
-            ? Math.round(
-                (10 + modifiers.baseDamageBonus * 0.5) *
-                  rally.multiplier *
-                  (wasPerfect ? modifiers.perfectDamageMultiplier : 1.15),
-              )
-            : 0;
+          const rallySpeed =
+            roomBaseSpeed + Math.min(440, rally.rallyCount * (16 + modifiers.rallySpeedBonus));
+          let nextSpeed = Math.max(ball.speed * 1.03, rallySpeed);
 
-        let appliedDmg = 0;
-        if (chipDamage > 0) {
-          appliedDmg = boss.applyDamage(chipDamage, true, ball.x);
-          outcome.scoreDelta += appliedDmg * 5;
-          if (boss.isDefeated) {
-            outcome.bossDefeated = true;
+          let spinApplied = 0;
+          if (isPerfect) {
+            ball.spin = 0;
+            ball.isPerfectCharged = true;
+            ball.pierceBricksLeft = Math.max(
+              ball.pierceBricksLeft,
+              modifiers.perfectBrickDamageBonus > 0 ? 1 : 0,
+            );
+            nextSpeed = Math.min(ARENA.maxBallSpeed, nextSpeed * 1.2 + 75);
+            outcome.perfectHitTriggered = true;
+            outcome.scoreDelta += Math.round(80 * rally.multiplier);
+          } else {
+            ball.isPerfectCharged = false;
+            ball.isShockwaveCharged = false;
+            ball.pierceBricksLeft = 0;
+            const paddleSpin = (paddle.vx / 620) * 1.35;
+            spinApplied = Math.max(-this.maxSpin, Math.min(this.maxSpin, paddleSpin));
+            ball.spin = spinApplied;
+            outcome.scoreDelta += Math.round(18 * rally.multiplier);
           }
-        } else {
-          boss.shieldFlash = 0.18;
-          boss.recoil = 4;
-        }
 
-        ball.shieldFlashTimer = 0.25;
-        ball.isPerfectCharged = false;
-        ball.isShockwaveCharged = false;
-        ball.spin = enemySpin;
-        const bounceSpeed = Math.min(ARENA.maxBallSpeed, Math.max(roomBaseSpeed, ball.speed * 0.98 + 14));
-        ball.setVelocityFromAngle(bounceSpeed, angle, 1);
+          ball.setVelocityFromAngle(nextSpeed, angle, -1);
+          paddle.triggerImpactRecoil(isPerfect);
+          rally.registerBounce(events, modifiers, isPerfect ? 'perfect' : 'paddle');
 
-        rally.registerBounce(events, modifiers, 'shield');
-        events.emit('onEnemyHit', {
-          ball,
-          boss,
-          damage: appliedDmg,
-          isShieldHit: true,
-          isPerfect: wasPerfect,
-          isShockwave: wasShockwave,
-          remainingHp: boss.hp,
-          maxHp: boss.maxHp,
-          x: ball.x,
-          y: boss.bottom,
-        });
+          events.emit('onPaddleHit', {
+            ball,
+            paddle,
+            impactFactor,
+            paddleVelocity: paddle.vx,
+            spinApplied,
+            isPerfect,
+            speed: ball.speed,
+          });
 
-        if (outcome.bossDefeated) {
+          if (isPerfect) {
+            events.emit('onPerfectHit', {
+              ball,
+              paddle,
+              impactFactor,
+              previousSpin,
+              speed: ball.speed,
+              rallyCount: rally.rallyCount,
+            });
+          }
           break;
         }
-        break;
-      }
 
-      // Zone de but ennemie (dégâts directs au boss !)
-      if (ball.vy < 0 && ball.y - ball.radius <= ARENA.goalTopY) {
-        ball.y = ARENA.goalTopY + ball.radius + 1;
-        const wasPerfect = ball.isPerfectCharged;
-        const wasShockwave = ball.isShockwaveCharged;
-        const base = 18 + modifiers.baseDamageBonus;
-        const perfMult = wasPerfect ? 1.75 * modifiers.perfectDamageMultiplier : 1;
-        const waveMult = wasShockwave ? 1.35 : 1;
-        const rawDamage = base * rally.multiplier * perfMult * waveMult;
-        const appliedDmg = boss.applyDamage(rawDamage, false, ball.x);
+        // Collision avec les raquettes sbires (avec leurs propres PV !)
+        let hitMinion = false;
+        for (const minion of boss.minions) {
+          if (minion.hp <= 0) continue;
+          const mLeft = minion.x - minion.width * 0.5;
+          const mRight = minion.x + minion.width * 0.5;
+          const mTop = minion.y - minion.height * 0.5;
+          const mBottom = minion.y + minion.height * 0.5;
 
-        ball.isPerfectCharged = false;
-        ball.isShockwaveCharged = false;
-        ball.spin *= 0.25;
-        ball.vy = Math.abs(ball.vy) * 0.92;
-        outcome.scoreDelta += appliedDmg * 10;
+          if (
+            ball.x + ball.radius >= mLeft - 1 &&
+            ball.x - ball.radius <= mRight + 1 &&
+            ball.y + ball.radius >= mTop - 1 &&
+            ball.y - ball.radius <= mBottom + 1
+          ) {
+            hitMinion = true;
+            const fromBelow = ball.vy < 0 || ball.y > minion.y;
+            if (fromBelow) {
+              ball.y = mBottom + ball.radius + 0.5;
+              const impact = Math.max(-1, Math.min(1, (ball.x - minion.x) / (minion.width * 0.5)));
+              ball.setVelocityFromAngle(ball.speed, impact * 0.85, 1);
+            } else {
+              ball.y = mTop - ball.radius - 0.5;
+              const impact = Math.max(-1, Math.min(1, (ball.x - minion.x) / (minion.width * 0.5)));
+              ball.setVelocityFromAngle(ball.speed, impact * 0.85, -1);
+            }
 
-        if (boss.isDefeated) {
-          outcome.bossDefeated = true;
+            const dmg =
+              (ball.isShockwaveCharged ? 2 : 1) +
+              (ball.isPerfectCharged ? 1 : 0) +
+              modifiers.minionBonusDamage;
+            const destroyed = boss.damageMinion(minion, dmg);
+            if (ball.isShockwaveCharged) {
+              minion.stunTimer = Math.max(minion.stunTimer, 1.3 + modifiers.shockwaveStunBonus);
+            }
+            if (destroyed) {
+              outcome.minionsBroken += 1;
+              outcome.scoreDelta += Math.round(140 * rally.multiplier);
+            } else {
+              outcome.scoreDelta += Math.round(35 * rally.multiplier);
+            }
+
+            ball.isPerfectCharged = false;
+            ball.isShockwaveCharged = false;
+            ball.pierceBricksLeft = 0;
+            ball.shieldFlashTimer = 0.22;
+
+            events.emit('onMinionHit', {
+              minion,
+              damage: dmg,
+              destroyed,
+              x: ball.x,
+              y: minion.y,
+            });
+            break;
+          }
+        }
+        if (hitMinion) break;
+
+        // Collision avec la raquette principale du boss
+        if (
+          ball.vy < 0 &&
+          ball.y - ball.radius <= boss.bottom &&
+          ball.y + ball.radius >= boss.top - 5 &&
+          ball.x + ball.radius >= boss.left - 2 &&
+          ball.x - ball.radius <= boss.right + 2
+        ) {
+          ball.y = boss.bottom + ball.radius + 0.5;
+          const impactFactor = Math.max(-1, Math.min(1, (ball.x - boss.x) / (boss.width * 0.5)));
+          const angle = impactFactor * 0.9;
+          const enemySpin = Math.max(
+            -this.maxSpin,
+            Math.min(this.maxSpin, (boss.vx / 480) * boss.enemySpinFactor),
+          );
+
+          const wasPerfect = ball.isPerfectCharged;
+          const wasShockwave = ball.isShockwaveCharged;
+
+          if (wasShockwave) {
+            // Identité forte de l'Onde de Choc : étourdit et repousse le bouclier du boss !
+            boss.stun(1.0 + modifiers.shockwaveStunBonus);
+            outcome.scoreDelta += Math.round(60 * rally.multiplier);
+          } else {
+            boss.shieldFlash = 0.18;
+            boss.recoil = wasPerfect ? 8 : 4;
+          }
+
+          ball.shieldFlashTimer = 0.25;
+          ball.isPerfectCharged = false;
+          ball.isShockwaveCharged = false;
+          ball.pierceBricksLeft = 0;
+          ball.spin = enemySpin;
+
+          const bounceSpeed = Math.min(
+            ARENA.maxBallSpeed,
+            Math.max(roomBaseSpeed, ball.speed * 0.98 + 12),
+          );
+          ball.setVelocityFromAngle(bounceSpeed, angle, 1);
+
+          rally.registerBounce(events, modifiers, 'shield');
+          events.emit('onEnemyShieldHit', {
+            ball,
+            boss,
+            isPerfect: wasPerfect,
+            isShockwave: wasShockwave,
+            x: ball.x,
+            y: boss.bottom,
+          });
+          break;
         }
 
-        events.emit('onEnemyHit', {
-          ball,
-          boss,
-          damage: appliedDmg,
-          isShieldHit: false,
-          isPerfect: wasPerfect,
-          isShockwave: wasShockwave,
-          remainingHp: boss.hp,
-          maxHp: boss.maxHp,
-          x: ball.x,
-          y: ARENA.goalTopY,
-        });
-        break;
-      }
+        // Collision avec le mur de briques cassables (derrière la raquette du boss !)
+        const brickResult = this.handleBrickCollision(ball, boss, modifiers, rally, events);
+        if (brickResult.hit) {
+          outcome.bricksBroken += brickResult.destroyedCount;
+          outcome.scoreDelta += brickResult.scoreDelta;
+          if (!brickResult.pierced) {
+            break;
+          }
+        }
 
-      // Zone de but joueur (balle perdue -> dégâts + reset multiplicateur)
-      if (ball.y - ball.radius > ARENA.goalBottomY) {
-        outcome.playerMissed = true;
-        break;
+        // Zone de but ennemie : K.O. INSTANTANÉ !
+        if (ball.vy < 0 && ball.y - ball.radius <= ARENA.goalTopY) {
+          ball.y = ARENA.goalTopY + ball.radius + 1;
+          boss.triggerKO(ball.x);
+          outcome.bossDefeated = true;
+          outcome.koBall = ball;
+          outcome.scoreDelta += Math.round(320 * room * rally.multiplier * 0.65);
+
+          events.emit('onBossGoalKO', {
+            ball,
+            boss,
+            room,
+            x: ball.x,
+            y: ARENA.goalTopY,
+          });
+          break;
+        }
+
+        // Zone de but joueur
+        if (ball.y - ball.radius > ARENA.goalBottomY) {
+          ball.dead = true;
+          if (ball.kind !== 'ally') {
+            outcome.playerLostLife = true;
+          }
+          break;
+        }
       }
     }
 
     return outcome;
+  }
+
+  private handleBrickCollision(
+    ball: Ball,
+    boss: EnemyBoss,
+    modifiers: RelicModifiers,
+    rally: RallySystem,
+    events: EventBus,
+  ): { hit: boolean; pierced: boolean; destroyedCount: number; scoreDelta: number } {
+    let hitBrick: BrickState | null = null;
+    let closestX = 0;
+    let closestY = 0;
+    let bestDistSq = Infinity;
+
+    for (const b of boss.bricks) {
+      if (b.hp <= 0) continue;
+      const cx = Math.max(b.x, Math.min(ball.x, b.x + b.width));
+      const cy = Math.max(b.y, Math.min(ball.y, b.y + b.height));
+      const dx = ball.x - cx;
+      const dy = ball.y - cy;
+      const dSq = dx * dx + dy * dy;
+      if (dSq <= ball.radius * ball.radius && dSq < bestDistSq) {
+        bestDistSq = dSq;
+        hitBrick = b;
+        closestX = cx;
+        closestY = cy;
+      }
+    }
+
+    if (!hitBrick) {
+      return { hit: false, pierced: false, destroyedCount: 0, scoreDelta: 0 };
+    }
+
+    const wasPerfect = ball.isPerfectCharged;
+    const wasShockwave = ball.isShockwaveCharged;
+    let dmg = 1;
+    if (wasShockwave) {
+      dmg = 2 + Math.min(1, modifiers.shockwavePierceBonus);
+    } else if (wasPerfect) {
+      dmg = 2 + Math.min(2, modifiers.perfectBrickDamageBonus);
+    }
+
+    const { destroyed, chainHits } = boss.damageBrick(hitBrick, dmg);
+    let destroyedCount = destroyed ? 1 : 0;
+    let scoreDelta = Math.round((destroyed ? 55 : 22) * rally.multiplier);
+
+    events.emit('onBrickHit', {
+      ball,
+      brick: hitBrick,
+      damage: dmg,
+      destroyed,
+      isExplosive: hitBrick.kind === 'explosive',
+      isPerfect: wasPerfect,
+      isShockwave: wasShockwave,
+      x: hitBrick.x + hitBrick.width * 0.5,
+      y: hitBrick.y + hitBrick.height * 0.5,
+    });
+
+    for (const ch of chainHits) {
+      if (ch.destroyed) destroyedCount += 1;
+      scoreDelta += Math.round((ch.destroyed ? 45 : 18) * rally.multiplier);
+      events.emit('onBrickHit', {
+        ball,
+        brick: ch.brick,
+        damage: 1,
+        destroyed: ch.destroyed,
+        isExplosive: false,
+        isPerfect: false,
+        isShockwave: false,
+        x: ch.brick.x + ch.brick.width * 0.5,
+        y: ch.brick.y + ch.brick.height * 0.5,
+      });
+    }
+
+    // Perforation : une balle avec `pierceBricksLeft > 0` traverse la brique détruite !
+    if (destroyed && ball.pierceBricksLeft > 0) {
+      ball.pierceBricksLeft -= 1;
+      rally.registerBounce(events, modifiers, 'brick');
+      return { hit: true, pierced: true, destroyedCount, scoreDelta };
+    }
+
+    // Sinon rebond classique cercle-AABB
+    const dx = ball.x - closestX;
+    const dy = ball.y - closestY;
+    if (Math.abs(dx) > Math.abs(dy)) {
+      ball.vx = dx >= 0 ? Math.abs(ball.vx) : -Math.abs(ball.vx);
+      ball.x += Math.sign(dx || 1) * 1.5;
+    } else {
+      ball.vy = dy >= 0 ? Math.abs(ball.vy) : -Math.abs(ball.vy);
+      ball.y += Math.sign(dy || 1) * 1.5;
+    }
+
+    // Une balle qui rebondit sur une brique perd sa charge explosive/perforante
+    ball.isPerfectCharged = false;
+    ball.isShockwaveCharged = false;
+    ball.pierceBricksLeft = 0;
+
+    rally.registerBounce(events, modifiers, 'brick');
+    return { hit: true, pierced: false, destroyedCount, scoreDelta };
   }
 
   private applyShockwaveToBall(
@@ -329,21 +500,35 @@ export class PhysicsSystem {
     rally: RallySystem,
     events: EventBus,
     modifiers: RelicModifiers,
-    wave: ActiveShockwave,
+    roomBaseSpeed: number,
   ): void {
-    // Annule toute courbe ennemie et renvoie la balle vers un angle légèrement opposé au bouclier IA
-    const openSideX = boss.x > ARENA.width * 0.5 ? ARENA.width * 0.24 : ARENA.width * 0.76;
-    const dx = openSideX - ball.x;
+    // Vise intelligemment la brèche la plus ouverte (ou le côté opposé au boss)
+    const aliveBricks = boss.bricks.filter((b) => b.hp > 0);
+    let targetX = boss.x > ARENA.width * 0.5 ? ARENA.width * 0.22 : ARENA.width * 0.78;
+    if (aliveBricks.length > 0 && aliveBricks.length < boss.totalBricks) {
+      // Cherche une brique explosive ou le côté le moins protégé
+      const explosive = aliveBricks.find((b) => b.kind === 'explosive');
+      if (explosive) {
+        targetX = explosive.x + explosive.width * 0.5;
+      } else {
+        const leftCount = aliveBricks.filter((b) => b.x + b.width * 0.5 < ARENA.width * 0.5).length;
+        const rightCount = aliveBricks.length - leftCount;
+        targetX = leftCount <= rightCount ? ARENA.width * 0.2 : ARENA.width * 0.8;
+      }
+    }
+
+    const dx = targetX - ball.x;
     const dy = ARENA.goalTopY - ball.y;
     const targetAngle = Math.max(-0.78, Math.min(0.78, Math.atan2(dx, Math.abs(dy))));
+    const boostedSpeed = Math.min(
+      ARENA.maxBallSpeed,
+      Math.max(roomBaseSpeed + 160, ball.speed * 1.15 + 70),
+    );
 
-    const boostedSpeed = Math.min(ARENA.maxBallSpeed, Math.max(ARENA.baseBallSpeed + 180, ball.speed * 1.18 + 80));
     ball.spin = 0;
     ball.isShockwaveCharged = true;
+    ball.pierceBricksLeft = Math.max(ball.pierceBricksLeft, 1 + Math.min(1, modifiers.shockwavePierceBonus));
     ball.setVelocityFromAngle(boostedSpeed, targetAngle, -1);
     rally.registerBounce(events, modifiers, 'skill');
-
-    // Note : on marque l'onde comme ayant intercepté la balle
-    wave.hasHitBall = true;
   }
 }
