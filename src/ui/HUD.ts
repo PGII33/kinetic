@@ -28,6 +28,7 @@ export class HUD {
   private readonly energyFillEl: HTMLElement;
   private readonly energyValEl: HTMLElement;
   private readonly relicsEl: HTMLElement;
+  private readonly toastEl: HTMLElement;
 
   private readonly parryBtn: HTMLButtonElement;
   private readonly skillBtn: HTMLButtonElement;
@@ -64,6 +65,7 @@ export class HUD {
       </header>
 
       <footer class="hud-bottom">
+        <div class="hud-toast" data-el="toast"></div>
         <div class="hud-relics" data-el="relics" aria-label="Reliques actives"></div>
 
         <div class="hud-status-row">
@@ -113,6 +115,7 @@ export class HUD {
     this.energyFillEl = this.q('[data-el="energy-fill"]');
     this.energyValEl = this.q('[data-el="energy-val"]');
     this.relicsEl = this.q('[data-el="relics"]');
+    this.toastEl = this.q('[data-el="toast"]');
 
     this.parryBtn = this.q('[data-el="btn-parry"]') as HTMLButtonElement;
     this.skillBtn = this.q('[data-el="btn-skill"]') as HTMLButtonElement;
@@ -213,6 +216,13 @@ export class HUD {
     this.skillSubEl.textContent = snap.skillReady
       ? `PERCE + ÉTOURDIT (${snap.shockwaveCost} ÉN.)`
       : `${Math.floor(snap.energy)}/${snap.shockwaveCost} ÉN. · SHIFT`;
+
+    if (snap.achievementToast) {
+      this.toastEl.textContent = snap.achievementToast;
+      this.toastEl.classList.add('is-visible');
+    } else {
+      this.toastEl.classList.remove('is-visible');
+    }
 
     const relicsKey = snap.relics.map((r) => `${r.id}:${r.stacks}`).join(',');
     if (relicsKey !== this.lastRelicsKey) {

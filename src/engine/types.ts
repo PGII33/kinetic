@@ -69,11 +69,12 @@ export type GamePhase =
   | 'playing'
   | 'paused'
   | 'relic-draft'
+  | 'altar'
   | 'gameover';
 
 export type BallKind = 'main' | 'ally' | 'hostile';
 
-export type RoomKind = 'duel' | 'breach' | 'swarm' | 'vault' | 'elite' | 'boss';
+export type RoomKind = 'duel' | 'breach' | 'swarm' | 'vault' | 'elite' | 'altar' | 'boss';
 
 export type BiomeId = 'nexus' | 'foundry' | 'bio' | 'observatory' | 'citadel';
 
@@ -323,6 +324,25 @@ export interface RunRewardSummary {
   isNewBestRoom: boolean;
 }
 
+export interface AltarOption {
+  id: 'heal' | 'blood-pact' | 'surge';
+  tag: string;
+  title: string;
+  description: string;
+  accent: 'ally' | 'danger' | 'shard' | 'orange';
+  disabled?: boolean;
+}
+
+export interface AchievementSnapshot {
+  id: string;
+  name: string;
+  description: string;
+  reward: number;
+  progress: number;
+  target: number;
+  unlocked: boolean;
+}
+
 export interface NextRoomPreview {
   room: number;
   sector: number;
@@ -378,10 +398,14 @@ export interface HudSnapshot {
   minionsBroken: number;
   relics: ActiveRelicSummary[];
   draftOptions: DraftOption[];
+  altarOptions: AltarOption[];
   nextRoomPreview: NextRoomPreview | null;
   nextRoomChoices: NextRoomPreview[];
   selectedNextRoomKind: RoomKind | null;
   metaUpgrades: MetaUpgradeSnapshot[];
+  achievements: AchievementSnapshot[];
+  achievementsUnlockedCount: number;
+  achievementToast: string | null;
   lastRunReward: RunRewardSummary | null;
   muted: boolean;
   koBannerText: string | null;

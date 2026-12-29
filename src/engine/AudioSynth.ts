@@ -1,12 +1,27 @@
+import type { BiomeId } from './types';
+
 /**
- * Synthétiseur Web Audio procédural minimaliste (zéro asset externe).
+ * Synthétiseur Web Audio procédural avec identité harmonique subtile par biome.
  */
+const BIOME_BASE_FREQ: Readonly<Record<BiomeId, number>> = {
+  nexus: 240,
+  foundry: 196,
+  bio: 278,
+  observatory: 312,
+  citadel: 220,
+};
+
 export class AudioSynth {
   private ctx: AudioContext | null = null;
   private muted = false;
+  private biome: BiomeId = 'nexus';
 
   get isMuted(): boolean {
     return this.muted;
+  }
+
+  setBiome(biome: BiomeId): void {
+    this.biome = biome;
   }
 
   toggleMute(): boolean {
@@ -24,7 +39,8 @@ export class AudioSynth {
   }
 
   playPaddleHit(multiplier: number): void {
-    const pitch = 240 + Math.min(220, (multiplier - 1) * 70);
+    const base = BIOME_BASE_FREQ[this.biome] ?? 240;
+    const pitch = base + Math.min(220, (multiplier - 1) * 70);
     this.tone('triangle', pitch, pitch * 1.32, 0.075, 0.13);
   }
 
@@ -35,7 +51,8 @@ export class AudioSynth {
   }
 
   playWallBounce(): void {
-    this.tone('sine', 420, 310, 0.04, 0.055);
+    const base = BIOME_BASE_FREQ[this.biome] ?? 240;
+    this.tone('sine', base * 1.65, base * 1.25, 0.04, 0.055);
   }
 
   playShieldHit(): void {
@@ -66,8 +83,9 @@ export class AudioSynth {
       return;
     }
     if (destroyed) {
-      this.tone('triangle', 540, 880, 0.09, 0.12);
-      this.tone('sine', 820, 1220, 0.09, 0.07);
+      const base = BIOME_BASE_FREQ[this.biome] ?? 240;
+      this.tone('triangle', base * 2.2, base * 3.5, 0.09, 0.12);
+      this.tone('sine', base * 3.2, base * 4.7, 0.09, 0.07);
     } else {
       this.tone('square', 460, 300, 0.055, 0.065);
     }
@@ -94,6 +112,13 @@ export class AudioSynth {
       setTimeout(() => {
         this.tone('triangle', freq, freq * 1.03, 0.26, 0.12);
       }, i * 55);
+    });
+  }
+
+  playAchievement(): void {
+    const notes = [587.33, 880, 1174.66];
+    notes.forEach((f, i) => {
+      setTimeout(() => this.tone('sine', f, f * 1.02, 0.18, 0.1), i * 70);
     });
   }
 

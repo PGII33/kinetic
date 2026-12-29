@@ -28,6 +28,7 @@ const ROOM_KIND_LABELS: Readonly<Record<RoomKind, string>> = {
   swarm: 'ESSAIM',
   vault: 'COFFRE',
   elite: 'ÉLITE',
+  altar: 'AUTEL',
   boss: 'BOSS',
 };
 
@@ -183,12 +184,17 @@ export function getSectorBiome(sector: number): BiomeId {
   return SECTOR_BIOME_ORDER[(sector - 1) % SECTOR_BIOME_ORDER.length] ?? 'nexus';
 }
 
-export function getSectorNodeKinds(sector: number, customMidKind?: RoomKind | null): RoomKind[] {
+export function getSectorNodeKinds(
+  sector: number,
+  customMidKind?: RoomKind | null,
+  customStep3Kind?: RoomKind | null,
+): RoomKind[] {
   const variety: RoomKind[] = ['breach', 'swarm', 'vault'];
   const defaultMid = variety[(sector - 1) % variety.length] ?? 'breach';
   const midKind =
     customMidKind && variety.includes(customMidKind) ? customMidKind : defaultMid;
-  return ['duel', midKind, 'elite', 'boss'];
+  const step3: RoomKind = customStep3Kind === 'altar' ? 'altar' : 'elite';
+  return ['duel', midKind, step3, 'boss'];
 }
 
 export function getNextRoomPreview(nextRoom: number, kindOverride?: RoomKind | null): NextRoomPreview {
@@ -206,12 +212,17 @@ export function getNextRoomPreview(nextRoom: number, kindOverride?: RoomKind | n
 
 export function getNextRoomChoices(nextRoom: number): NextRoomPreview[] {
   const stepInSector = ((nextRoom - 1) % ARENA.roomsPerSector) + 1;
-  if (stepInSector !== 2) return [];
-  const sector = Math.floor((nextRoom - 1) / ARENA.roomsPerSector) + 1;
-  const variety: RoomKind[] = ['breach', 'swarm', 'vault'];
-  const first = variety[(sector - 1) % variety.length] ?? 'breach';
-  const second = variety[sector % variety.length] ?? 'swarm';
-  return [getNextRoomPreview(nextRoom, first), getNextRoomPreview(nextRoom, second)];
+  if (stepInSector === 2) {
+    const sector = Math.floor((nextRoom - 1) / ARENA.roomsPerSector) + 1;
+    const variety: RoomKind[] = ['breach', 'swarm', 'vault'];
+    const first = variety[(sector - 1) % variety.length] ?? 'breach';
+    const second = variety[sector % variety.length] ?? 'swarm';
+    return [getNextRoomPreview(nextRoom, first), getNextRoomPreview(nextRoom, second)];
+  }
+  if (stepInSector === 3) {
+    return [getNextRoomPreview(nextRoom, 'elite'), getNextRoomPreview(nextRoom, 'altar')];
+  }
+  return [];
 }
 
 export function createRoomConfig(room: number, kindOverride?: RoomKind | null): RoomConfig {
@@ -220,7 +231,11 @@ export function createRoomConfig(room: number, kindOverride?: RoomKind | null): 
   const tier = sector - 1;
   const biomeId = getSectorBiome(sector);
   const biomeLabel = BIOME_THEMES[biomeId].label;
-  const nodes = getSectorNodeKinds(sector, stepInSector === 2 ? kindOverride : null);
+  const nodes = getSectorNodeKinds(
+    sector,
+    stepInSector === 2 ? kindOverride : null,
+    stepInSector === 3 ? kindOverride : null,
+  );
   const roomKind = nodes[stepInSector - 1] ?? 'duel';
   const roomKindLabel = ROOM_KIND_LABELS[roomKind];
   const innerW = ARENA.width - ARENA.wallX * 2;
@@ -413,6 +428,45 @@ export function createRoomConfig(room: number, kindOverride?: RoomKind | null): 
       },
       shardBonus: 16,
       mechanicTag: '3 NOYAUX ◇',
+    };
+  }
+
+  // === SALLE 3B : AUTEL (Événement risque / récompense avant le Boss) ===
+  if (roomKind === 'altar') {
+    return {
+      room,
+      sector,
+      stepInSector,
+      roomKind: 'altar',
+      roomKindLabel: 'AUTEL',
+      biomeId,
+      biomeLabel,
+      tier,
+      archetype: 'guardian',
+      bossName: `AUTEL · S${sector}`,
+      bossSubtitle: 'Forge de Terrain',
+      bossMechanicHint: 'Un pacte avant le Boss : soin, risque ou surcharge.',
+      hasMainPaddle: false,
+      enemyPaddleWidth: 0,
+      enemySpeed: 0,
+      enemyReaction: 0,
+      enemySpinPower: 0,
+      enemyErrorMargin: 0,
+      baseBallSpeed: baseSpeed,
+      brickPattern: 'none',
+      brickRows: 0,
+      brickCols: 0,
+      armoredChance: 0,
+      explosiveCount: 0,
+      minionCount: 0,
+      minionRows: 1,
+      minionHp: 0,
+      minionWidth: 0,
+      multiBallInterval: 0,
+      maxHostileBalls: 0,
+      hazards: { bumperLayout: 'none', hasBoostGate: false, windForce: 0, windFlipInterval: 0, shardTargetCount: 0 },
+      shardBonus: 0,
+      mechanicTag: 'RISQUE / BONUS',
     };
   }
 
@@ -1038,6 +1092,20 @@ export class EnemyBoss {
       if (this.multiBallInterval > 0) {
         const charge = this.multiBallChargeRatio;
         const orbR = 4 + charge * 4.5;
+        // Télégraphe visuel quand le tir hostile est imminent (> 72%)
+        if (charge > 0.72) {
+          ctx.save();
+          ctx.strokeStyle = PALETTE.danger;
+          ctx.globalAlpha = 0.25 + (charge - 0.72) * 1.6;
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([5, 6]);
+          ctx.beginPath();
+          ctx.moveTo(this.x, yDraw + hh + 12);
+          ctx.lineTo(this.x, ARENA.playerPaddleY - 24);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
         ctx.fillStyle = charge > 0.82 ? PALETTE.danger : 'rgba(251, 113, 133, 0.72)';
         ctx.shadowColor = PALETTE.danger;
         ctx.shadowBlur = charge > 0.8 ? 16 : 6;

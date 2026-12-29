@@ -170,6 +170,7 @@ body {
 .room-kind-pill.kind-swarm { border-color: rgba(56, 189, 248, 0.65); color: #38bdf8; }
 .room-kind-pill.kind-vault { border-color: rgba(250, 204, 21, 0.65); color: var(--shard); }
 .room-kind-pill.kind-elite { border-color: rgba(250, 204, 21, 0.65); color: var(--shard); }
+.room-kind-pill.kind-altar { border-color: rgba(250, 204, 21, 0.75); color: var(--shard); }
 .room-kind-pill.kind-boss { border-color: rgba(251, 113, 133, 0.75); color: var(--danger); }
 
 .next-room-pill {
@@ -259,6 +260,122 @@ body {
   box-shadow: 0 0 14px rgba(56, 189, 248, 0.24);
 }
 
+.route-btn.kind-altar.is-selected {
+  border-color: var(--shard);
+  background: rgba(250, 204, 21, 0.14);
+  box-shadow: 0 0 14px rgba(250, 204, 21, 0.25);
+}
+
+.shop-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.tab-btn {
+  height: 36px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(248, 250, 252, 0.03);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+
+.tab-btn.is-active {
+  border-color: var(--shard);
+  color: var(--shard);
+  background: rgba(250, 204, 21, 0.12);
+}
+
+.ach-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(13, 15, 20, 0.85);
+}
+
+.ach-card.is-unlocked {
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(52, 211, 153, 0.06);
+}
+
+.ach-info {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ach-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.ach-name {
+  color: var(--white);
+}
+
+.ach-card.is-unlocked .ach-name {
+  color: var(--ally);
+}
+
+.ach-reward {
+  font-size: 10px;
+  color: var(--shard);
+}
+
+.ach-card.is-unlocked .ach-reward {
+  color: var(--ally);
+}
+
+.ach-desc {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ach-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(248, 250, 252, 0.1);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.ach-fill {
+  height: 100%;
+  background: var(--shard);
+}
+
+.ach-card.is-unlocked .ach-fill {
+  background: var(--ally);
+}
+
+.ach-count {
+  flex: 0 0 42px;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.relic-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .hud-sep {
   opacity: 0.35;
 }
@@ -337,6 +454,29 @@ body {
   max-width: 560px;
   width: 100%;
   margin: 0 auto;
+}
+
+.hud-toast {
+  align-self: center;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(250, 204, 21, 0.65);
+  background: rgba(13, 15, 20, 0.88);
+  color: var(--shard);
+  box-shadow: 0 0 14px rgba(250, 204, 21, 0.28);
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  pointer-events: none;
+}
+
+.hud-toast.is-visible {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 /* Barre de reliques strictement sur UNE ligne compacte */

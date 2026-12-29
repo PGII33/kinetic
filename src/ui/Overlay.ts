@@ -1,4 +1,4 @@
-import type { HudSnapshot, MetaUpgradeId, RoomKind } from '../engine/types';
+import type { AltarOption, HudSnapshot, MetaUpgradeId, RoomKind } from '../engine/types';
 
 export interface OverlayCallbacks {
   onStart: () => void;
@@ -6,6 +6,7 @@ export interface OverlayCallbacks {
   onRestart: () => void;
   onReturnTitle: () => void;
   onSelectRelic: (id: string) => void;
+  onSelectAltar: (id: AltarOption['id']) => void;
   onSelectNextRoom: (kind: RoomKind) => void;
   onOpenShop: (from: 'title' | 'gameover' | 'paused') => void;
   onOpenGuide: (from: 'title' | 'paused') => void;
@@ -20,6 +21,7 @@ export class Overlay {
   readonly element: HTMLElement;
   private readonly callbacks: OverlayCallbacks;
   private lastRenderKey = '';
+  private shopTab: 'upgrades' | 'achievements' = 'upgrades';
 
   constructor(callbacks: OverlayCallbacks) {
     this.callbacks = callbacks;
@@ -38,14 +40,18 @@ export class Overlay {
 
     const renderKey = [
       snap.phase,
+      this.shopTab,
       snap.room,
       snap.shards,
+      snap.playerHp,
       snap.playerMaxHp,
       snap.bestScore,
       snap.bestRoom,
+      snap.achievementsUnlockedCount,
       snap.nextRoomPreview?.room ?? '',
       snap.selectedNextRoomKind ?? '',
       snap.draftOptions.map((o) => `${o.id}:${o.currentStacks}`).join(','),
+      snap.altarOptions.map((a) => `${a.id}:${a.disabled ? 1 : 0}`).join(','),
       snap.metaUpgrades.map((u) => `${u.id}:${u.level}:${u.canAfford ? 1 : 0}`).join(','),
       snap.relics.map((r) => `${r.id}:${r.stacks}`).join(','),
       snap.lastRunReward ? `${snap.lastRunReward.shardsEarned}` : '',
@@ -73,6 +79,9 @@ export class Overlay {
         break;
       case 'relic-draft':
         this.renderRelicDraft(snap);
+        break;
+      case 'altar':
+        this.renderAltar(snap);
         break;
       case 'gameover':
         this.renderGameOver(snap);
@@ -128,7 +137,7 @@ export class Overlay {
   }
 
   private renderShop(snap: HudSnapshot): void {
-    const cards = snap.metaUpgrades
+    const upgradesHtml = snap.metaUpgrades
       .map((u) => {
         const pips = Array.from({ length: u.maxLevel }, (_, i) =>
           `<span class="lvl-pip ${i < u.level ? `is-on accent-${u.accent}` : ''}"></span>`,
@@ -157,15 +166,48 @@ export class Overlay {
       })
       .join('');
 
+    const achievementsHtml = snap.achievements
+      .map((a) => {
+        const pct = Math.round((a.progress / a.target) * 100);
+        return `
+          <div class="ach-card ${a.unlocked ? 'is-unlocked' : ''}">
+            <div class="ach-info">
+              <div class="ach-header">
+                <span class="ach-name">${a.unlocked ? '✓ ' : ''}${a.name}</span>
+                <span class="ach-reward">${a.unlocked ? 'OBTENU' : `+${a.reward} ◇`}</span>
+              </div>
+              <div class="ach-desc">${a.description}</div>
+              <div class="ach-bar">
+                <div class="ach-fill" style="width:${pct}%"></div>
+              </div>
+            </div>
+            <span class="ach-count">${a.progress}/${a.target}</span>
+          </div>
+        `;
+      })
+      .join('');
+
     this.element.innerHTML = `
       <div class="modal modal-wide modal-scroll">
         <div class="title-top-row">
           <span class="eyebrow hl-shard">FORGE PERMANENTE</span>
           <span class="shard-pill">◇ ${snap.shards}</span>
         </div>
-        <h2 class="modal-heading">AMÉLIORATIONS</h2>
-        <p class="lead-compact">Conservées entre toutes tes parties. Départ : ${snap.playerMaxHp} PV max.</p>
-        <div class="upgrade-list">${cards}</div>
+        <div class="shop-tabs">
+          <button type="button" class="tab-btn ${this.shopTab === 'upgrades' ? 'is-active' : ''}" data-tab="upgrades">
+            AMÉLIORATIONS
+          </button>
+          <button type="button" class="tab-btn ${this.shopTab === 'achievements' ? 'is-active' : ''}" data-tab="achievements">
+            SUCCÈS (${snap.achievementsUnlockedCount}/${snap.achievements.length})
+          </button>
+        </div>
+        ${
+          this.shopTab === 'upgrades'
+            ? `<p class="lead-compact">Conservées entre toutes tes parties. Départ : ${snap.playerMaxHp} PV max.</p>
+               <div class="upgrade-list">${upgradesHtml}</div>`
+            : `<p class="lead-compact">Chaque succès débloque automatiquement sa récompense en ◇ Éclats.</p>
+               <div class="upgrade-list">${achievementsHtml}</div>`
+        }
         <div class="btn-row">
           <button type="button" class="ghost-btn" data-action="back">RETOUR</button>
           <button type="button" class="primary-btn" data-action="play-now">JOUER</button>
@@ -175,6 +217,16 @@ export class Overlay {
 
     this.bind('[data-action="back"]', () => this.callbacks.onCloseSub());
     this.bind('[data-action="play-now"]', () => this.callbacks.onStart());
+    this.element.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = btn.dataset.tab as 'upgrades' | 'achievements' | undefined;
+        if (t && t !== this.shopTab) {
+          this.shopTab = t;
+          this.lastRenderKey = '';
+          this.update(snap);
+        }
+      });
+    });
     this.element.querySelectorAll<HTMLButtonElement>('[data-buy-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
         btn.blur();
@@ -338,6 +390,48 @@ export class Overlay {
         btn.blur();
         const id = btn.dataset.relicId;
         if (id) this.callbacks.onSelectRelic(id);
+      });
+    });
+  }
+
+  private renderAltar(snap: HudSnapshot): void {
+    const cards = snap.altarOptions
+      .map(
+        (opt) => `
+          <button
+            type="button"
+            class="relic-card accent-${opt.accent === 'danger' ? 'orange' : opt.accent === 'shard' ? 'white' : opt.accent}"
+            data-altar-id="${opt.id}"
+            ${opt.disabled ? 'disabled' : ''}
+          >
+            <div class="relic-card-top">
+              <span class="relic-tag">${opt.tag}</span>
+              <span class="relic-lvl">${opt.disabled ? 'INDISPONIBLE' : 'AVANT LE BOSS'}</span>
+            </div>
+            <div class="relic-name">${opt.title}</div>
+            <div class="relic-desc">${opt.description}</div>
+          </button>
+        `,
+      )
+      .join('');
+
+    this.element.innerHTML = `
+      <div class="modal modal-wide modal-scroll">
+        <div class="title-top-row">
+          <span class="eyebrow hl-shard">SECTEUR ${snap.sector} · AUTEL</span>
+          <span class="shard-pill">◇ ${snap.shards} · ${snap.playerHp}/${snap.playerMaxHp} PV</span>
+        </div>
+        <h2 class="modal-heading">FORGE DE TERRAIN</h2>
+        <p class="lead-compact">Choisis un pacte avant d’affronter le Boss du secteur.</p>
+        <div class="relic-grid">${cards}</div>
+      </div>
+    `;
+
+    this.element.querySelectorAll<HTMLButtonElement>('[data-altar-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        btn.blur();
+        const id = btn.dataset.altarId as AltarOption['id'] | undefined;
+        if (id) this.callbacks.onSelectAltar(id);
       });
     });
   }

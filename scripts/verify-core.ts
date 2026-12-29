@@ -12,6 +12,7 @@ import { ArenaHazards } from '../src/systems/ArenaHazards';
 import { PhysicsSystem } from '../src/systems/PhysicsSystem';
 import { RallySystem } from '../src/systems/RallySystem';
 import { createDefaultModifiers, RelicSystem, REPAIR_DRAFT_ID } from '../src/systems/RelicSystem';
+import { AchievementSystem } from '../src/systems/AchievementSystem';
 import { MetaSystem } from '../src/systems/MetaSystem';
 
 // Mock minimal localStorage for Node
@@ -95,8 +96,21 @@ function testRoomsAndBranching(): void {
   const choicesS1 = getNextRoomChoices(2);
   assert.equal(choicesS1.length, 2, 'Step 2 must offer 2 route choices');
   assert.notEqual(choicesS1[0]!.roomKind, choicesS1[1]!.roomKind, 'Choices must differ');
-  assert.equal(getNextRoomChoices(3).length, 0, 'Non-branching room must return []');
-  console.log('✓ 20 rooms, 5 biomes, 6 room kinds & branching OK');
+
+  const choicesStep3 = getNextRoomChoices(3);
+  assert.equal(choicesStep3.length, 2, 'Step 3 must offer Elite vs Altar');
+  assert.deepEqual(
+    choicesStep3.map((c) => c.roomKind),
+    ['elite', 'altar'],
+  );
+
+  const altarCfg = createRoomConfig(3, 'altar');
+  assert.equal(altarCfg.roomKind, 'altar');
+  assert.equal(altarCfg.hasMainPaddle, false);
+  assert.equal(altarCfg.brickPattern, 'none');
+
+  assert.equal(getNextRoomChoices(4).length, 0, 'Boss step must return []');
+  console.log('✓ 20 rooms, 5 biomes, 6 room kinds, Elite/Altar & branching OK');
 }
 
 function testHardCapsAndRelics(): void {
@@ -276,7 +290,30 @@ function testPhysicsSimulationAndKO(): void {
   console.log('✓ Physics invariants, instant KO, ally balls, vault cores, anti-stall & shockwave OK');
 }
 
+function testAchievements(): void {
+  store.clear();
+  const ach = new AchievementSystem();
+  assert.equal(ach.unlockedCount, 0);
+  const u1 = ach.increment('roomsCleared', 1);
+  assert.equal(u1.length, 1);
+  assert.equal(u1[0]!.reward, 15);
+
+  // Must not unlock twice
+  const u2 = ach.increment('roomsCleared', 1);
+  assert.equal(u2.length, 0);
+
+  const u3 = ach.recordMax('bestSector', 3);
+  assert.equal(u3.length, 1);
+  assert.equal(ach.unlockedCount, 2);
+
+  // Verify persistence
+  const reloaded = new AchievementSystem();
+  assert.equal(reloaded.unlockedCount, 2);
+  console.log('✓ AchievementSystem thresholds, rewards & persistence OK');
+}
+
 testMetaProgression();
+testAchievements();
 testRoomsAndBranching();
 testHardCapsAndRelics();
 testPhysicsSimulationAndKO();

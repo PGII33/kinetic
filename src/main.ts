@@ -26,6 +26,7 @@ function bootstrap(): void {
     onRestart: () => engine?.startNewRun(),
     onReturnTitle: () => engine?.returnToTitle(),
     onSelectRelic: (id) => engine?.selectRelic(id),
+    onSelectAltar: (id) => engine?.selectAltarOption(id),
     onSelectNextRoom: (kind) => engine?.selectNextRoomKind(kind),
     onOpenShop: (from) => engine?.openShop(from),
     onOpenGuide: (from) => engine?.openGuide(from),

@@ -5,6 +5,7 @@ import { InputManager } from './InputManager';
 import {
   ARENA,
   PALETTE,
+  type AltarOption,
   type GamePhase,
   type HudSnapshot,
   type MetaUpgradeId,
@@ -24,6 +25,7 @@ import {
   getSectorNodeKinds,
 } from '../entities/EnemyBoss';
 import { Paddle } from '../entities/Paddle';
+import { AchievementSystem } from '../systems/AchievementSystem';
 import { ArenaHazards } from '../systems/ArenaHazards';
 import { MetaSystem } from '../systems/MetaSystem';
 import { ParticleSystem } from '../systems/ParticleSystem';
@@ -42,6 +44,7 @@ export class GameEngine {
   readonly events = new EventBus();
   private readonly audio = new AudioSynth();
   private readonly meta = new MetaSystem();
+  private readonly achievements = new AchievementSystem();
   private readonly biomes = new BiomeRenderer();
   private readonly hazards = new ArenaHazards();
   private readonly canvas: HTMLCanvasElement;
@@ -83,6 +86,10 @@ export class GameEngine {
   private nextRoomChoices: NextRoomPreview[] = [];
   private selectedNextRoomKind: RoomKind | null = null;
   private chosenMidKindForSector: RoomKind | null = null;
+  private chosenStep3KindForSector: RoomKind | null = null;
+  private tookDamageInCurrentRoom = false;
+  private achievementToast: string | null = null;
+  private achievementToastTimer = 0;
 
   private hintUsedParry = false;
   private hintUsedShockwave = false;
@@ -153,6 +160,8 @@ export class GameEngine {
     this.nextRoomChoices = [];
     this.selectedNextRoomKind = null;
     this.chosenMidKindForSector = null;
+    this.chosenStep3KindForSector = null;
+    this.tookDamageInCurrentRoom = false;
     this.hitstopTimer = 0;
     this.shakeIntensity = 0;
     this.hintUsedParry = this.meta.tutorialDismissed;
@@ -214,8 +223,48 @@ export class GameEngine {
         this.playerHp = this.playerMaxHp;
       }
       this.audio.playUpgradeBuy();
+      this.handleAchievementUnlocks(this.achievements.syncUpgradesCount(this.meta.totalUpgradeLevels));
       this.emitHudSnapshot();
     }
+  }
+
+  selectAltarOption(optionId: AltarOption['id']): void {
+    if (this.phase !== 'altar') return;
+    this.audio.unlock();
+
+    if (optionId === 'heal') {
+      if (this.playerHp < this.playerMaxHp) {
+        this.playerHp = Math.min(this.playerMaxHp, this.playerHp + 1);
+      } else {
+        this.rally.addEnergy(100);
+      }
+      this.audio.playShardPickup();
+    } else if (optionId === 'blood-pact') {
+      if (this.playerHp <= 1) return;
+      this.playerHp = Math.max(1, this.playerHp - 1);
+      const gained = this.meta.awardShards(Math.round(35 * this.meta.shardMultiplier));
+      this.runShardsEarned += gained;
+      this.rally.addEnergy(100);
+      // Offre aussi un bonus gratuit immédiatement
+      this.relics.rollDraft(false);
+      const free = this.relics.draftOptions[0];
+      if (free) {
+        this.relics.pickRelic(free.id, this.createRelicContext());
+        this.paddle.syncWidth(this.modifiers.playerWidthBonus);
+      }
+      this.audio.playBossKO();
+    } else {
+      const gained = this.meta.awardShards(Math.round(18 * this.meta.shardMultiplier));
+      this.runShardsEarned += gained;
+      this.rally.addEnergy(100);
+      this.audio.playUpgradeBuy();
+    }
+
+    // Passe directement au Boss de secteur !
+    this.setupRoom(this.room + 1, true);
+    this.phase = 'playing';
+    this.particles.emitRing(ARENA.width * 0.5, ARENA.height * 0.5, 250, PALETTE.orange, 0.45, 3.5);
+    this.emitHudSnapshot();
   }
 
   selectNextRoomKind(kind: RoomKind): void {
@@ -234,16 +283,25 @@ export class GameEngine {
     this.paddle.syncWidth(this.modifiers.playerWidthBonus);
     const nextRoom = this.room + 1;
     const nextStep = ((nextRoom - 1) % ARENA.roomsPerSector) + 1;
-    const override = nextStep === 2 ? this.selectedNextRoomKind : null;
+    const override = nextStep === 2 || nextStep === 3 ? this.selectedNextRoomKind : null;
     if (nextStep === 1) {
       this.chosenMidKindForSector = null;
+      this.chosenStep3KindForSector = null;
     } else if (nextStep === 2 && override) {
       this.chosenMidKindForSector = override;
+    } else if (nextStep === 3 && override) {
+      this.chosenStep3KindForSector = override;
     }
     this.nextRoomChoices = [];
     this.selectedNextRoomKind = null;
 
     this.setupRoom(nextRoom, true, override);
+    if (this.roomConfig.roomKind === 'altar') {
+      this.phase = 'altar';
+      this.koBannerText = null;
+      this.emitHudSnapshot();
+      return;
+    }
     this.phase = 'playing';
     this.koBannerText = null;
     this.particles.emitRing(ARENA.width * 0.5, ARENA.height * 0.5, 240, PALETTE.cyan, 0.45, 3);
@@ -383,6 +441,7 @@ export class GameEngine {
 
     this.events.on('onPerfectHit', ({ ball, previousSpin }) => {
       this.perfectCount += 1;
+      this.handleAchievementUnlocks(this.achievements.increment('totalPerfects', 1));
       this.hintUsedParry = true;
       if (this.hintUsedParry && this.hintUsedShockwave) {
         this.meta.dismissTutorial();
@@ -509,6 +568,15 @@ export class GameEngine {
     });
 
     this.events.on('onBossGoalKO', ({ reason, x, y }) => {
+      if (reason === 'cores') {
+        this.handleAchievementUnlocks(this.achievements.increment('vaultsOpened', 1));
+      }
+      if (this.roomConfig.roomKind === 'boss') {
+        this.handleAchievementUnlocks(this.achievements.increment('bossesKilled', 1));
+        if (!this.tookDamageInCurrentRoom) {
+          this.handleAchievementUnlocks(this.achievements.increment('flawlessBosses', 1));
+        }
+      }
       this.audio.playBossKO();
       this.hitstopTimer = ARENA.koHitstopMs / 1000;
       this.addShake(14);
@@ -572,6 +640,9 @@ export class GameEngine {
   private setupRoom(roomNumber: number, resetServe: boolean, kindOverride?: RoomKind | null): void {
     this.room = roomNumber;
     this.roomConfig = createRoomConfig(roomNumber, kindOverride);
+    this.audio.setBiome(this.roomConfig.biomeId);
+    this.tookDamageInCurrentRoom = false;
+    this.handleAchievementUnlocks(this.achievements.recordMax('bestSector', this.roomConfig.sector));
     this.boss.configure(this.roomConfig);
     this.hazards.configure(this.roomConfig.hazards);
     this.paddle.reset(this.modifiers.playerWidthBonus);
@@ -607,6 +678,13 @@ export class GameEngine {
 
   private update(dt: number): void {
     this.biomes.update(dt, this.roomConfig.biomeId);
+
+    if (this.achievementToastTimer > 0) {
+      this.achievementToastTimer = Math.max(0, this.achievementToastTimer - dt);
+      if (this.achievementToastTimer === 0) {
+        this.achievementToast = null;
+      }
+    }
 
     if (this.shakeIntensity > 0) {
       this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 38);
@@ -733,8 +811,15 @@ export class GameEngine {
       const gained = this.meta.awardShards(Math.round(outcome.shardsGained * this.meta.shardMultiplier));
       this.runShardsEarned += gained;
     }
-    this.bricksBroken += outcome.bricksBroken;
-    this.minionsBroken += outcome.minionsBroken;
+    if (outcome.bricksBroken > 0) {
+      this.bricksBroken += outcome.bricksBroken;
+      this.handleAchievementUnlocks(this.achievements.increment('totalBricks', outcome.bricksBroken));
+    }
+    if (outcome.minionsBroken > 0) {
+      this.minionsBroken += outcome.minionsBroken;
+      this.handleAchievementUnlocks(this.achievements.increment('totalMinions', outcome.minionsBroken));
+    }
+    this.handleAchievementUnlocks(this.achievements.recordMax('bestRally', this.rally.maxRally));
 
     this.balls = this.balls.filter((b) => !b.dead);
     for (const ball of this.balls) {
@@ -814,6 +899,7 @@ export class GameEngine {
     }
 
     this.playerHp = Math.max(0, this.playerHp - 1);
+    this.tookDamageInCurrentRoom = true;
     this.playerInvulnTimer = 0.9;
     this.paddle.triggerHurtFlash();
     const { previousRally, previousMultiplier } = this.rally.resetComboOnPlayerHit();
@@ -840,6 +926,7 @@ export class GameEngine {
 
   private handleRoomVictory(): void {
     this.roomsCleared += 1;
+    this.handleAchievementUnlocks(this.achievements.increment('roomsCleared', 1));
     const baseRoomShards = this.meta.calculateRoomClearShards(this.room);
     const bonus = Math.round(this.roomConfig.shardBonus * this.meta.shardMultiplier);
     const awarded = this.meta.awardShards(baseRoomShards + bonus);
@@ -1050,6 +1137,47 @@ export class GameEngine {
     this.input.setViewportTransform(this.arenaScale, this.arenaOffsetX);
   };
 
+  private handleAchievementUnlocks(unlocked: Array<{ name: string; reward: number }>): void {
+    if (unlocked.length === 0) return;
+    let totalBonus = 0;
+    for (const u of unlocked) totalBonus += u.reward;
+    this.meta.awardShards(totalBonus);
+    const first = unlocked[0]!;
+    this.achievementToast = `SUCCÈS · ${first.name} (+${totalBonus} ◇)`;
+    this.achievementToastTimer = 3.2;
+    this.audio.playAchievement();
+  }
+
+  private getAltarOptions(): AltarOption[] {
+    return [
+      {
+        id: 'heal',
+        tag: 'SOIN',
+        title: this.playerHp < this.playerMaxHp ? 'Réparer +1 PV' : 'Recharge Complète',
+        description:
+          this.playerHp < this.playerMaxHp
+            ? 'Restaure 1 PV avant d’affronter le Boss du secteur.'
+            : 'PV déjà au max : recharge ton Onde de Choc à 100%.',
+        accent: 'ally',
+      },
+      {
+        id: 'blood-pact',
+        tag: 'RISQUE',
+        title: 'Pacte de Sang',
+        description: 'Sacrifie 1 PV → +35 ◇, Onde à 100% et +1 Bonus gratuit immédiat.',
+        accent: 'danger',
+        disabled: this.playerHp <= 1,
+      },
+      {
+        id: 'surge',
+        tag: 'SÛR',
+        title: 'Surcharge d’Éclats',
+        description: 'Gagne immédiatement +18 ◇ et recharge ton Onde à 100%.',
+        accent: 'shard',
+      },
+    ];
+  }
+
   private emitHudSnapshot(): void {
     const cost = this.rally.getSkillCost(this.modifiers);
     const windDir: -1 | 0 | 1 = this.hazards.windZone
@@ -1075,7 +1203,11 @@ export class GameEngine {
       biomeLabel: this.roomConfig.biomeLabel,
       mechanicTag: this.roomConfig.mechanicTag,
       activeWindDir: windDir,
-      sectorNodeKinds: getSectorNodeKinds(this.roomConfig.sector, this.chosenMidKindForSector),
+      sectorNodeKinds: getSectorNodeKinds(
+        this.roomConfig.sector,
+        this.chosenMidKindForSector,
+        this.chosenStep3KindForSector,
+      ),
       bossName: this.boss.name,
       bossSubtitle: this.boss.subtitle,
       bossMechanicHint: this.boss.mechanicHint,
@@ -1108,10 +1240,14 @@ export class GameEngine {
       minionsBroken: this.minionsBroken,
       relics: this.relics.summaries,
       draftOptions: this.relics.draftOptions,
+      altarOptions: this.phase === 'altar' ? this.getAltarOptions() : [],
       nextRoomPreview: nextPreview,
       nextRoomChoices: this.phase === 'relic-draft' ? this.nextRoomChoices : [],
       selectedNextRoomKind: this.phase === 'relic-draft' ? this.selectedNextRoomKind : null,
       metaUpgrades: this.meta.getUpgradeSnapshots(),
+      achievements: this.achievements.getSnapshots(),
+      achievementsUnlockedCount: this.achievements.unlockedCount,
+      achievementToast: this.achievementToast,
       lastRunReward: this.lastRunReward,
       muted: this.audio.isMuted,
       koBannerText: this.koBannerText,

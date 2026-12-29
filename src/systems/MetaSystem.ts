@@ -136,6 +136,10 @@ export class MetaSystem {
     return this.state.totalBosses;
   }
 
+  get totalUpgradeLevels(): number {
+    return Object.values(this.state.upgrades).reduce((sum, n) => sum + n, 0);
+  }
+
   get tutorialDismissed(): boolean {
     return this.state.tutorialDismissed;
   }
