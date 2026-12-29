@@ -8,15 +8,14 @@ export interface HudCallbacks {
 }
 
 /**
- * HUD épuré et borné :
- * - En haut : salle, score, Éclats (◇), nom du boss, briques/sbires restants
- * - Barre de reliques STRICTEMENT limitée à une seule ligne compacte (max 6 badges + « +N »)
- *   pour ne jamais masquer l'arène de jeu !
- * - En bas : PV (losanges), multiplicateur & jauge d'énergie, boutons d'action explicites
+ * HUD compact avec indicateur de secteur (Duel → Brèche/Essaim/Coffre → Élite → Boss),
+ * badge de type de salle, et barre de reliques plafonnée sur une seule ligne.
  */
 export class HUD {
   readonly element: HTMLElement;
-  private readonly topRoomEl: HTMLElement;
+  private readonly topSectorEl: HTMLElement;
+  private readonly sectorNodesEl: HTMLElement;
+  private readonly topKindEl: HTMLElement;
   private readonly topBossEl: HTMLElement;
   private readonly topStatusEl: HTMLElement;
   private readonly scoreEl: HTMLElement;
@@ -36,6 +35,7 @@ export class HUD {
 
   private lastHpKey = '';
   private lastRelicsKey = '';
+  private lastNodesKey = '';
 
   constructor(callbacks: HudCallbacks) {
     this.element = document.createElement('div');
@@ -44,15 +44,17 @@ export class HUD {
       <header class="hud-top">
         <div class="hud-boss-meta">
           <div class="hud-room-line">
-            <span class="hud-room" data-el="room">SALLE 01</span>
-            <span class="hud-sep">/</span>
+            <span class="hud-sector" data-el="sector">SEC 1</span>
+            <span class="sector-nodes" data-el="nodes"></span>
+            <span class="hud-sep">·</span>
             <span class="hud-score" data-el="score">0000</span>
-            <span class="hud-sep">/</span>
+            <span class="hud-sep">·</span>
             <span class="hud-shards" data-el="shards">◇ 0</span>
           </div>
           <div class="hud-boss-line">
-            <span class="hud-boss-name" data-el="boss">AEGIS-01</span>
-            <span class="hud-boss-status" data-el="boss-status">6/6 BRIQUES</span>
+            <span class="room-kind-pill" data-el="kind">DUEL</span>
+            <span class="hud-boss-name" data-el="boss">VIGILE</span>
+            <span class="hud-boss-status" data-el="boss-status">5/5 MUR</span>
           </div>
         </div>
         <div class="hud-actions">
@@ -95,7 +97,9 @@ export class HUD {
       </footer>
     `;
 
-    this.topRoomEl = this.q('[data-el="room"]');
+    this.topSectorEl = this.q('[data-el="sector"]');
+    this.sectorNodesEl = this.q('[data-el="nodes"]');
+    this.topKindEl = this.q('[data-el="kind"]');
     this.topBossEl = this.q('[data-el="boss"]');
     this.topStatusEl = this.q('[data-el="boss-status"]');
     this.scoreEl = this.q('[data-el="score"]');
@@ -140,10 +144,25 @@ export class HUD {
     const visible = snap.phase === 'playing' || snap.phase === 'paused' || snap.phase === 'relic-draft';
     this.element.classList.toggle('is-hidden', !visible);
 
-    this.topRoomEl.textContent = `S${String(snap.room).padStart(2, '0')}`;
-    this.topBossEl.textContent = snap.bossName;
+    this.topSectorEl.textContent = `S${snap.sector}`;
     this.scoreEl.textContent = String(snap.score).padStart(4, '0');
     this.shardsEl.textContent = `◇ ${snap.shards}`;
+
+    const nodesKey = `${snap.sector}:${snap.stepInSector}:${snap.sectorNodeKinds.join(',')}`;
+    if (nodesKey !== this.lastNodesKey) {
+      this.lastNodesKey = nodesKey;
+      this.sectorNodesEl.innerHTML = snap.sectorNodeKinds
+        .map((kind, i) => {
+          const step = i + 1;
+          const state = step < snap.stepInSector ? 'is-done' : step === snap.stepInSector ? 'is-now' : '';
+          return `<span class="s-node kind-${kind} ${state}" title="${kind.toUpperCase()}"></span>`;
+        })
+        .join('');
+    }
+
+    this.topKindEl.textContent = snap.roomKindLabel;
+    this.topKindEl.className = `room-kind-pill kind-${snap.roomKind}`;
+    this.topBossEl.textContent = snap.bossName;
 
     if (snap.koBannerText) {
       this.topStatusEl.textContent = snap.koBannerText;
@@ -151,16 +170,21 @@ export class HUD {
     } else {
       this.topStatusEl.classList.remove('is-ko');
       const parts: string[] = [];
-      parts.push(`${snap.bossBricksAlive}/${snap.bossBricksTotal} MUR`);
+      if (snap.roomKind === 'vault' && snap.bossCoresAlive > 0) {
+        parts.push(`${snap.bossCoresAlive} NOYAUX ◇`);
+      } else if (snap.bossBricksTotal > 0) {
+        parts.push(`${snap.bossBricksAlive}/${snap.bossBricksTotal} MUR`);
+      }
       if (snap.bossMinionsAlive > 0) parts.push(`${snap.bossMinionsAlive} SB.`);
-      if (snap.activeBalls > 1) parts.push(`${snap.activeBalls} BALLES`);
+      if (snap.activeBalls > 1) parts.push(`${snap.activeBalls} B.`);
+      if (snap.activeWindDir !== 0) parts.push(snap.activeWindDir > 0 ? 'FLUX →' : '← FLUX');
       this.topStatusEl.textContent = parts.join(' · ');
     }
 
     this.muteBtn.textContent = snap.muted ? 'OFF' : 'SFX';
     this.muteBtn.classList.toggle('is-muted', snap.muted);
 
-    // PV joueur (losanges)
+    // PV joueur
     const hpKey = `${snap.playerHp}/${snap.playerMaxHp}`;
     if (hpKey !== this.lastHpKey) {
       this.lastHpKey = hpKey;
@@ -171,7 +195,6 @@ export class HUD {
       this.hpTrackEl.innerHTML = diamonds.join('');
     }
 
-    // Rallye & énergie
     const formattedMult = `x${snap.multiplier.toFixed(2).replace(/\.?0+$/, '')}`;
     this.multEl.textContent = formattedMult;
     this.multEl.classList.toggle('is-hot', snap.multiplier >= 2);
@@ -182,7 +205,6 @@ export class HUD {
     this.energyValEl.textContent = `${energyPct}%`;
     this.energyFillEl.classList.toggle('is-ready', snap.skillReady);
 
-    // Boutons d'action
     this.parryBtn.classList.toggle('is-active', snap.parryActive);
     this.parryBtn.classList.toggle('is-cooling', snap.parryReadyRatio < 0.99 && !snap.parryActive);
 
@@ -192,7 +214,6 @@ export class HUD {
       ? `PERCE + ÉTOURDIT (${snap.shockwaveCost} ÉN.)`
       : `${Math.floor(snap.energy)}/${snap.shockwaveCost} ÉN. · SHIFT`;
 
-    // Barre de reliques compacte sur UNE seule ligne, plafonnée
     const relicsKey = snap.relics.map((r) => `${r.id}:${r.stacks}`).join(',');
     if (relicsKey !== this.lastRelicsKey) {
       this.lastRelicsKey = relicsKey;

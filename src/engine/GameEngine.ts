@@ -1,4 +1,5 @@
 import { AudioSynth } from './AudioSynth';
+import { BiomeRenderer } from './BiomeRenderer';
 import { EventBus } from './EventBus';
 import { InputManager } from './InputManager';
 import {
@@ -7,14 +8,23 @@ import {
   type GamePhase,
   type HudSnapshot,
   type MetaUpgradeId,
+  type NextRoomPreview,
   type RelicContext,
   type RelicModifiers,
   type RoomConfig,
+  type RoomKind,
   type RunRewardSummary,
 } from './types';
 import { Ball } from '../entities/Ball';
-import { createRoomConfig, EnemyBoss } from '../entities/EnemyBoss';
+import {
+  createRoomConfig,
+  EnemyBoss,
+  getNextRoomChoices,
+  getNextRoomPreview,
+  getSectorNodeKinds,
+} from '../entities/EnemyBoss';
 import { Paddle } from '../entities/Paddle';
+import { ArenaHazards } from '../systems/ArenaHazards';
 import { MetaSystem } from '../systems/MetaSystem';
 import { ParticleSystem } from '../systems/ParticleSystem';
 import { PhysicsSystem, type ActiveShockwave } from '../systems/PhysicsSystem';
@@ -24,14 +34,16 @@ import { createDefaultModifiers, RelicSystem } from '../systems/RelicSystem';
 /**
  * Cœur du jeu Kinetic :
  * - Boucle fixe découplée du rendu, gestion du DPR, hitstop, screen shake
- * - Multi-balles (principale, alliées vertes, hostiles roses)
- * - Mur de briques cassables, raquettes sbires avec PV, K.O. instantané au but
- * - Méta-progression roguelite persistante (Éclats & Forge)
+ * - Secteurs de 4 salles variées (Duel, Brèche, Essaim, Coffre, Élite, Boss)
+ * - 5 biomes visuels procéduraux + modificateurs d'arène (bumpers, porte turbo, flux, cibles ◇)
+ * - Multi-balles, briques cassables, sbires à PV, méta-progression persistante (Forge)
  */
 export class GameEngine {
   readonly events = new EventBus();
   private readonly audio = new AudioSynth();
   private readonly meta = new MetaSystem();
+  private readonly biomes = new BiomeRenderer();
+  private readonly hazards = new ArenaHazards();
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly input: InputManager;
@@ -64,12 +76,14 @@ export class GameEngine {
   private minionsBroken = 0;
   private lastRunReward: RunRewardSummary | null = null;
 
-  // Séquence de célébration K.O. avant le draft de reliques
   private koTransitionTimer = 0;
   private koBannerText: string | null = null;
   private bossIntroBannerTimer = 0;
 
-  // Petits repères contextuels en salle 1 (disparaissent dès que maîtrisés)
+  private nextRoomChoices: NextRoomPreview[] = [];
+  private selectedNextRoomKind: RoomKind | null = null;
+  private chosenMidKindForSector: RoomKind | null = null;
+
   private hintUsedParry = false;
   private hintUsedShockwave = false;
 
@@ -120,7 +134,7 @@ export class GameEngine {
       shockwaveRadiusBonus: this.meta.shockwaveRadiusBonus,
       shockwaveCostDiscount: this.meta.shockwaveCostDiscount,
     });
-    this.rally.resetForRun();
+    this.rally.resetForRun(this.meta.startingEnergy);
     this.particles.clear();
     this.activeShockwaves = [];
 
@@ -136,6 +150,9 @@ export class GameEngine {
     this.lastRunReward = null;
     this.koTransitionTimer = 0;
     this.koBannerText = null;
+    this.nextRoomChoices = [];
+    this.selectedNextRoomKind = null;
+    this.chosenMidKindForSector = null;
     this.hitstopTimer = 0;
     this.shakeIntensity = 0;
     this.hintUsedParry = this.meta.tutorialDismissed;
@@ -201,6 +218,13 @@ export class GameEngine {
     }
   }
 
+  selectNextRoomKind(kind: RoomKind): void {
+    if (this.phase !== 'relic-draft') return;
+    if (!this.nextRoomChoices.some((c) => c.roomKind === kind)) return;
+    this.selectedNextRoomKind = kind;
+    this.emitHudSnapshot();
+  }
+
   selectRelic(relicId: string): void {
     if (this.phase !== 'relic-draft') return;
     this.audio.unlock();
@@ -208,7 +232,18 @@ export class GameEngine {
     if (!picked) return;
 
     this.paddle.syncWidth(this.modifiers.playerWidthBonus);
-    this.setupRoom(this.room + 1, true);
+    const nextRoom = this.room + 1;
+    const nextStep = ((nextRoom - 1) % ARENA.roomsPerSector) + 1;
+    const override = nextStep === 2 ? this.selectedNextRoomKind : null;
+    if (nextStep === 1) {
+      this.chosenMidKindForSector = null;
+    } else if (nextStep === 2 && override) {
+      this.chosenMidKindForSector = override;
+    }
+    this.nextRoomChoices = [];
+    this.selectedNextRoomKind = null;
+
+    this.setupRoom(nextRoom, true, override);
     this.phase = 'playing';
     this.koBannerText = null;
     this.particles.emitRing(ARENA.width * 0.5, ARENA.height * 0.5, 240, PALETTE.cyan, 0.45, 3);
@@ -253,12 +288,23 @@ export class GameEngine {
       addEnergy: (amount) => {
         this.rally.addEnergy(amount);
       },
+      awardShards: (amount, x, y) => {
+        const gained = this.meta.awardShards(Math.round(amount * this.meta.shardMultiplier));
+        if (gained > 0) {
+          this.runShardsEarned += gained;
+          this.particles.emitCallout(`+${gained} ◇`, x, y - 16, PALETTE.shard, 12);
+        }
+      },
       spawnAllyBall: (x, y) => this.spawnAllyBall(x, y),
       damageNearestBrick: (amount, label) => {
         const living = this.boss.bricks.filter((b) => b.hp > 0);
         if (living.length === 0) return false;
         const target = living[Math.floor(Math.random() * living.length)]!;
-        const { destroyed, chainHits } = this.boss.damageBrick(target, amount);
+        const { destroyed, chainHits } = this.boss.damageBrick(
+          target,
+          amount,
+          this.modifiers.explosiveDamageBonus,
+        );
         if (destroyed) this.bricksBroken += 1;
         const cx = target.x + target.width * 0.5;
         const cy = target.y + target.height * 0.5;
@@ -341,7 +387,6 @@ export class GameEngine {
       if (this.hintUsedParry && this.hintUsedShockwave) {
         this.meta.dismissTutorial();
       }
-
       this.audio.playPerfectHit();
       this.hitstopTimer = ARENA.perfectHitstopMs / 1000;
       this.addShake(10);
@@ -372,20 +417,55 @@ export class GameEngine {
       this.addShake(1.3);
     });
 
-    this.events.on('onBrickHit', ({ destroyed, isExplosive, isPerfect, isShockwave, x, y }) => {
-      this.audio.playBrickHit(destroyed, isExplosive);
-      const color = isExplosive
-        ? PALETTE.orange
-        : isShockwave || isPerfect
-          ? PALETTE.orange
-          : PALETTE.cyan;
-      this.particles.emitBurst(x, y, color, destroyed ? (isExplosive ? 22 : 12) : 6, {
-        speedMin: 70,
-        speedMax: isExplosive ? 380 : 250,
-        size: destroyed ? 5 : 3.5,
-        life: isExplosive ? 0.48 : 0.3,
+    this.events.on('onBumperHit', ({ x, y }) => {
+      this.audio.playBumperHit();
+      this.particles.emitRing(x, y, 58, PALETTE.violet, 0.24, 3);
+      this.particles.emitBurst(x, y, PALETTE.violet, 10, {
+        speedMin: 90,
+        speedMax: 260,
+        size: 4,
       });
-      if (isExplosive && destroyed) {
+      this.addShake(3.2);
+    });
+
+    this.events.on('onBoostGate', ({ x, y }) => {
+      this.audio.playBoostGate();
+      this.particles.emitRing(x, y, 76, PALETTE.orange, 0.28, 3);
+      this.particles.emitCallout('TURBO !', x, y - 20, PALETTE.orange, 13);
+      this.addShake(2.8);
+    });
+
+    this.events.on('onShardTargetHit', ({ value, x, y }) => {
+      this.audio.playShardPickup();
+      this.particles.emitRing(x, y, 52, PALETTE.shard, 0.28, 2.5);
+      this.particles.emitBurst(x, y, PALETTE.shard, 12, {
+        speedMin: 80,
+        speedMax: 250,
+        size: 4.5,
+      });
+      this.particles.emitCallout(`+${value} ◇`, x, y - 16, PALETTE.shard, 14);
+    });
+
+    this.events.on('onBrickHit', ({ destroyed, isExplosive, isCore, isPerfect, isShockwave, x, y }) => {
+      this.audio.playBrickHit(destroyed, isExplosive);
+      const color = isCore
+        ? PALETTE.shard
+        : isExplosive
+          ? PALETTE.orange
+          : isShockwave || isPerfect
+            ? PALETTE.orange
+            : PALETTE.cyan;
+      this.particles.emitBurst(x, y, color, destroyed ? (isExplosive || isCore ? 22 : 12) : 6, {
+        speedMin: 70,
+        speedMax: isExplosive || isCore ? 380 : 250,
+        size: destroyed ? 5 : 3.5,
+        life: isExplosive || isCore ? 0.48 : 0.3,
+      });
+      if (isCore && destroyed) {
+        this.particles.emitRing(x, y, 108, PALETTE.shard, 0.38, 4);
+        this.particles.emitCallout('NOYAU BRISÉ !', x, y - 10, PALETTE.shard, 14);
+        this.addShake(8);
+      } else if (isExplosive && destroyed) {
         this.particles.emitRing(x, y, 108, PALETTE.orange, 0.34, 4);
         this.particles.emitCallout('BOOM !', x, y - 8, PALETTE.orange, 16);
         this.addShake(9);
@@ -428,30 +508,28 @@ export class GameEngine {
       }
     });
 
-    this.events.on('onBossGoalKO', ({ x, y }) => {
+    this.events.on('onBossGoalKO', ({ reason, x, y }) => {
       this.audio.playBossKO();
       this.hitstopTimer = ARENA.koHitstopMs / 1000;
-      this.addShake(15);
-      this.particles.pulseFlash(0.3, PALETTE.orange);
-      this.particles.emitRing(x, y, 280, PALETTE.orange, 0.62, 5);
-      this.particles.emitRing(ARENA.width * 0.5, y + 40, 320, PALETTE.cyan, 0.7, 4);
-      this.particles.emitBurst(x, y + 10, PALETTE.orange, 32, {
+      this.addShake(14);
+      this.particles.pulseFlash(0.28, reason === 'cores' ? PALETTE.shard : PALETTE.orange);
+      this.particles.emitRing(x, y, 280, reason === 'cores' ? PALETTE.shard : PALETTE.orange, 0.62, 5);
+      this.particles.emitRing(ARENA.width * 0.5, ARENA.goalTopY + 40, 310, PALETTE.cyan, 0.7, 4);
+      this.particles.emitBurst(x, y + 10, reason === 'cores' ? PALETTE.shard : PALETTE.orange, 30, {
         dirAngle: Math.PI * 0.5,
         spread: Math.PI,
         speedMin: 150,
-        speedMax: 520,
-        size: 6.5,
-        life: 0.65,
+        speedMax: 500,
+        size: 6.2,
+        life: 0.62,
       });
-      this.particles.emitBurst(ARENA.width * 0.5, y + 24, PALETTE.cyan, 26, {
-        dirAngle: Math.PI * 0.5,
-        spread: Math.PI,
-        speedMin: 120,
-        speedMax: 440,
-        size: 5.5,
-        life: 0.6,
-      });
-      this.particles.emitCallout('K.O. ! BUT !', ARENA.width * 0.5, ARENA.height * 0.42, PALETTE.orange, 28);
+      const label =
+        reason === 'cores'
+          ? 'COFFRE OUVERT !'
+          : this.roomConfig.roomKind === 'boss'
+            ? 'K.O. ! BUT !'
+            : 'VICTOIRE !';
+      this.particles.emitCallout(label, ARENA.width * 0.5, ARENA.height * 0.42, reason === 'cores' ? PALETTE.shard : PALETTE.orange, 26);
     });
 
     this.events.on('onRallyThreshold', ({ threshold, multiplier }) => {
@@ -491,15 +569,16 @@ export class GameEngine {
     });
   }
 
-  private setupRoom(roomNumber: number, resetServe: boolean): void {
+  private setupRoom(roomNumber: number, resetServe: boolean, kindOverride?: RoomKind | null): void {
     this.room = roomNumber;
-    this.roomConfig = createRoomConfig(roomNumber);
+    this.roomConfig = createRoomConfig(roomNumber, kindOverride);
     this.boss.configure(this.roomConfig);
+    this.hazards.configure(this.roomConfig.hazards);
     this.paddle.reset(this.modifiers.playerWidthBonus);
     this.activeShockwaves = [];
     this.koTransitionTimer = 0;
     this.koBannerText = null;
-    this.bossIntroBannerTimer = resetServe ? 2.4 : 0;
+    this.bossIntroBannerTimer = resetServe ? 2.5 : 0;
 
     const mainBall = new Ball('main');
     if (resetServe) {
@@ -527,6 +606,8 @@ export class GameEngine {
   }
 
   private update(dt: number): void {
+    this.biomes.update(dt, this.roomConfig.biomeId);
+
     if (this.shakeIntensity > 0) {
       this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 38);
     }
@@ -554,7 +635,6 @@ export class GameEngine {
       this.playerInvulnTimer = Math.max(0, this.playerInvulnTimer - dt);
     }
 
-    // Séquence de célébration K.O. avant d'ouvrir le draft de reliques
     if (this.koTransitionTimer > 0) {
       this.koTransitionTimer -= dt;
       this.particles.update(dt);
@@ -584,7 +664,7 @@ export class GameEngine {
       }
     }
 
-    // 2. Onde de Choc (renvoie TOUTES les balles + perce-brique + étourdit le boss)
+    // 2. Onde de Choc
     this.rally.update(dt);
     if (inputState.skillPressed) {
       this.input.consumeSkill();
@@ -622,19 +702,21 @@ export class GameEngine {
       }
     }
 
-    // 3. Boss, sbires et multi-balles hostiles
+    // 3. Modificateurs d'arène & adversaire
+    this.hazards.update(dt);
     const hostileCount = this.balls.filter((b) => !b.dead && b.kind === 'hostile').length;
     const spawnHostile = this.boss.update(dt, this.balls, hostileCount);
     if (spawnHostile) {
       this.spawnHostileBall();
     }
 
-    // 4. Simulation physique multi-balles
+    // 4. Simulation physique
     const outcome = this.physics.step(
       dt,
       this.balls,
       this.paddle,
       this.boss,
+      this.hazards,
       this.rally,
       this.events,
       this.modifiers,
@@ -647,34 +729,32 @@ export class GameEngine {
       this.score += outcome.scoreDelta;
       this.meta.recordBestScore(this.score);
     }
+    if (outcome.shardsGained > 0) {
+      const gained = this.meta.awardShards(Math.round(outcome.shardsGained * this.meta.shardMultiplier));
+      this.runShardsEarned += gained;
+    }
     this.bricksBroken += outcome.bricksBroken;
     this.minionsBroken += outcome.minionsBroken;
 
-    // Nettoyage des balles sorties / alliées expirées
     this.balls = this.balls.filter((b) => !b.dead);
-
     for (const ball of this.balls) {
       ball.recordTrailSample(this.rally.energyRatio);
     }
     this.particles.update(dt);
 
-    // 5. K.O. du boss !
     if (outcome.bossDefeated) {
-      this.handleBossKO();
+      this.handleRoomVictory();
       return;
     }
 
-    // 6. Perte de vie joueur (protégé par une brève invulnérabilité si multi-balles)
     if (outcome.playerLostLife) {
       this.handlePlayerMiss();
     } else if (this.balls.length === 0) {
-      // Sécurité : si une balle alliée était seule et a disparu, on relance une principale
       const replacement = new Ball('main');
       replacement.resetForServe(this.paddle.x, this.paddle.top - replacement.radius - 18, 0.72);
       this.balls.push(replacement);
     }
 
-    // 7. Mise à jour HUD (~30 Hz)
     this.hudEmitTimer += dt;
     if (this.hudEmitTimer >= 0.032) {
       this.hudEmitTimer = 0;
@@ -706,8 +786,9 @@ export class GameEngine {
       this.particles.emitBurst(demoBall.x, demoBall.y, PALETTE.white, 4, { size: 3 });
     }
 
-    if (demoBall.y - demoBall.radius <= this.boss.bottom && demoBall.vy < 0) {
-      demoBall.y = this.boss.bottom + demoBall.radius;
+    const bounceY = this.boss.hasMainPaddle ? this.boss.bottom : ARENA.brickZoneTopY + 52;
+    if (demoBall.y - demoBall.radius <= bounceY && demoBall.vy < 0) {
+      demoBall.y = bounceY + demoBall.radius;
       demoBall.vy = Math.abs(demoBall.vy);
       this.boss.shieldFlash = 0.16;
       this.particles.emitBurst(demoBall.x, demoBall.y, PALETTE.cyan, 6, { size: 3.5 });
@@ -724,7 +805,6 @@ export class GameEngine {
 
   private handlePlayerMiss(): void {
     if (this.playerInvulnTimer > 0) {
-      // Ne perd pas 2 PV coup sur coup pendant une salve multi-balles
       if (this.balls.filter((b) => b.kind !== 'ally').length === 0) {
         const replacement = new Ball('main');
         replacement.resetForServe(this.paddle.x, this.paddle.top - replacement.radius - 18, 0.72);
@@ -749,7 +829,6 @@ export class GameEngine {
       return;
     }
 
-    // Purge les balles hostiles restantes et relance proprement une balle principale
     this.balls = this.balls.filter((b) => b.kind === 'main' && !b.dead);
     if (this.balls.length === 0) {
       const replacement = new Ball('main');
@@ -759,12 +838,13 @@ export class GameEngine {
     this.emitHudSnapshot();
   }
 
-  private handleBossKO(): void {
+  private handleRoomVictory(): void {
     this.roomsCleared += 1;
-    const roomShards = this.meta.calculateRoomClearShards(this.room);
-    const awarded = this.meta.awardShards(roomShards);
+    const baseRoomShards = this.meta.calculateRoomClearShards(this.room);
+    const bonus = Math.round(this.roomConfig.shardBonus * this.meta.shardMultiplier);
+    const awarded = this.meta.awardShards(baseRoomShards + bonus);
     this.runShardsEarned += awarded;
-    this.score += 250 * this.room;
+    this.score += 220 * this.room;
     this.meta.recordBestScore(this.score);
 
     this.events.emit('onRoomClear', {
@@ -774,7 +854,7 @@ export class GameEngine {
       shardsEarned: awarded,
     });
 
-    this.koBannerText = `K.O. ! +${awarded} ◇`;
+    this.koBannerText = `+${awarded} ◇`;
     this.koTransitionTimer = 0.92;
     this.input.resetBuffers();
     this.emitHudSnapshot();
@@ -783,6 +863,9 @@ export class GameEngine {
   private finalizeRoomClear(): void {
     this.koBannerText = null;
     this.relics.rollDraft(this.playerHp < this.playerMaxHp);
+    const choices = getNextRoomChoices(this.room + 1);
+    this.nextRoomChoices = choices;
+    this.selectedNextRoomKind = choices[0]?.roomKind ?? null;
     this.phase = 'relic-draft';
     this.emitHudSnapshot();
   }
@@ -818,19 +901,34 @@ export class GameEngine {
     const ctx = this.ctx;
     ctx.save();
 
-    ctx.fillStyle = PALETTE.bg;
-    ctx.fillRect(0, 0, this.viewWidth, this.viewHeight);
+    // Fond global du biome actif
+    this.biomes.renderFullBackground(ctx, this.viewWidth, this.viewHeight, this.roomConfig.biomeId);
 
     const shakeX = this.shakeIntensity > 0 ? (Math.random() * 2 - 1) * this.shakeIntensity : 0;
     const shakeY = this.shakeIntensity > 0 ? (Math.random() * 2 - 1) * this.shakeIntensity : 0;
-    ctx.translate(this.arenaOffsetX + shakeX * this.arenaScale, this.arenaOffsetY + shakeY * this.arenaScale);
+    ctx.translate(
+      this.arenaOffsetX + shakeX * this.arenaScale,
+      this.arenaOffsetY + shakeY * this.arenaScale,
+    );
     ctx.scale(this.arenaScale, this.arenaScale);
 
-    this.renderArenaBackground(ctx);
+    const shockwaveReady = this.phase === 'playing' && this.rally.canUseSkill(this.modifiers);
+    this.biomes.renderArena(
+      ctx,
+      this.roomConfig.biomeId,
+      this.roomConfig.roomKind,
+      this.elapsedTime,
+      this.rally.energyRatio,
+      this.rally.multiplier,
+      this.rally.rallyCount,
+      this.phase === 'playing' && !this.koBannerText,
+      shockwaveReady,
+    );
+
+    this.hazards.render(ctx, this.elapsedTime);
     this.renderShockwaves(ctx);
     this.boss.render(ctx, this.elapsedTime);
 
-    const shockwaveReady = this.phase === 'playing' && this.rally.canUseSkill(this.modifiers);
     const shockwaveRadius = Math.min(
       ARENA.maxShockwaveRadius,
       ARENA.shockwaveMaxRadius + this.modifiers.shockwaveRadiusBonus,
@@ -847,118 +945,49 @@ export class GameEngine {
     ctx.restore();
   }
 
-  private renderArenaBackground(ctx: CanvasRenderingContext2D): void {
-    const innerLeft = ARENA.wallX;
-    const innerRight = ARENA.width - ARENA.wallX;
-    const innerWidth = innerRight - innerLeft;
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(innerLeft, ARENA.goalTopY, innerWidth, ARENA.goalBottomY - ARENA.goalTopY);
-    ctx.clip();
-
-    const step = 36;
-    ctx.strokeStyle = PALETTE.grid;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let x = innerLeft + step; x < innerRight; x += step) {
-      ctx.moveTo(x, ARENA.goalTopY);
-      ctx.lineTo(x, ARENA.goalBottomY);
-    }
-    for (let y = ARENA.goalTopY + step; y < ARENA.goalBottomY; y += step) {
-      ctx.moveTo(innerLeft, y);
-      ctx.lineTo(innerRight, y);
-    }
-    ctx.stroke();
-
-    const midY = (ARENA.goalTopY + ARENA.goalBottomY) * 0.5;
-    ctx.strokeStyle = PALETTE.gridMajor;
-    ctx.setLineDash([8, 10]);
-    ctx.beginPath();
-    ctx.moveTo(innerLeft, midY);
-    ctx.lineTo(innerRight, midY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.beginPath();
-    ctx.arc(ARENA.width * 0.5, midY, 64, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // Filigrane discret du multiplicateur
-    if (this.phase === 'playing' && this.rally.rallyCount >= 3 && !this.koBannerText) {
-      const heat = this.rally.energyRatio;
-      ctx.save();
-      ctx.font = '800 84px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = PALETTE.orange;
-      ctx.globalAlpha = 0.05 + heat * 0.08;
-      ctx.fillText(`x${this.rally.multiplier.toFixed(1).replace(/\.0$/, '')}`, ARENA.width * 0.5, midY);
-      ctx.restore();
-    }
-
-    // Lueur orange subtile derrière la zone joueur quand l'Onde de Choc est prête
-    const skillReady = this.rally.canUseSkill(this.modifiers);
-    if (this.phase === 'playing' && skillReady) {
-      const g = ctx.createLinearGradient(0, ARENA.goalBottomY - 82, 0, ARENA.goalBottomY);
-      g.addColorStop(0, 'rgba(249, 115, 22, 0)');
-      g.addColorStop(1, 'rgba(249, 115, 22, 0.14)');
-      ctx.fillStyle = g;
-      ctx.fillRect(innerLeft, ARENA.goalBottomY - 82, innerWidth, 82);
-    }
-
-    ctx.restore();
-
-    const wallGlow = this.rally.energyRatio;
-    ctx.save();
-    ctx.strokeStyle = wallGlow > 0.65 ? 'rgba(249, 115, 22, 0.55)' : 'rgba(248, 250, 252, 0.22)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(innerLeft, ARENA.goalTopY);
-    ctx.lineTo(innerLeft, ARENA.goalBottomY);
-    ctx.moveTo(innerRight, ARENA.goalTopY);
-    ctx.lineTo(innerRight, ARENA.goalBottomY);
-    ctx.stroke();
-
-    ctx.strokeStyle = 'rgba(248, 250, 252, 0.2)';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([6, 8]);
-    ctx.beginPath();
-    ctx.moveTo(innerLeft, ARENA.goalBottomY);
-    ctx.lineTo(innerRight, ARENA.goalBottomY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.restore();
-  }
-
   private renderDiegeticHints(ctx: CanvasRenderingContext2D): void {
     if (this.phase !== 'playing') return;
 
-    // Bannière discrète de début de salle présentant la mécanique du boss
     if (this.bossIntroBannerTimer > 0 && !this.koBannerText) {
       const alpha = Math.min(1, this.bossIntroBannerTimer * 1.4);
+      const badgeCol =
+        this.roomConfig.roomKind === 'boss'
+          ? PALETTE.danger
+          : this.roomConfig.roomKind === 'vault'
+            ? PALETTE.shard
+            : this.roomConfig.roomKind === 'breach'
+              ? PALETTE.orange
+              : PALETTE.cyan;
+
       ctx.save();
-      ctx.globalAlpha = alpha * 0.92;
-      ctx.fillStyle = 'rgba(13, 15, 20, 0.78)';
-      ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
-      ctx.lineWidth = 1.2;
+      ctx.globalAlpha = alpha * 0.94;
+      ctx.fillStyle = 'rgba(13, 15, 20, 0.82)';
+      ctx.strokeStyle = badgeCol;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.roundRect(48, 378, ARENA.width - 96, 52, 10);
+      ctx.roundRect(42, 342, ARENA.width - 84, 58, 10);
       ctx.fill();
       ctx.stroke();
 
-      ctx.font = '800 13px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = '800 10px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'center';
-      ctx.fillStyle = PALETTE.cyan;
-      ctx.fillText(`${this.boss.name} · ${this.boss.subtitle.toUpperCase()}`, ARENA.width * 0.5, 398);
+      ctx.fillStyle = badgeCol;
+      ctx.fillText(
+        `SECTEUR ${this.roomConfig.sector} · ${this.roomConfig.roomKindLabel} · ${this.roomConfig.biomeLabel}`,
+        ARENA.width * 0.5,
+        360,
+      );
 
-      ctx.font = '600 11px Inter, system-ui, sans-serif';
+      ctx.font = '800 14px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = PALETTE.white;
+      ctx.fillText(`${this.boss.name} — ${this.boss.subtitle}`, ARENA.width * 0.5, 377);
+
+      ctx.font = '600 10.5px Inter, system-ui, sans-serif';
       ctx.fillStyle = PALETTE.whiteSoft;
-      ctx.fillText(this.boss.mechanicHint, ARENA.width * 0.5, 417);
+      ctx.fillText(this.boss.mechanicHint, ARENA.width * 0.5, 392);
       ctx.restore();
     }
 
-    // Mini rappel ultra-discret en salle 1 tant que le joueur n'a pas testé Parade/Onde
     if (this.room === 1 && this.bossIntroBannerTimer <= 0 && !this.koBannerText) {
       const hints: string[] = [];
       if (!this.hintUsedParry) hints.push('ESPACE / CLIC G : PARADE (SMASH)');
@@ -1023,9 +1052,30 @@ export class GameEngine {
 
   private emitHudSnapshot(): void {
     const cost = this.rally.getSkillCost(this.modifiers);
+    const windDir: -1 | 0 | 1 = this.hazards.windZone
+      ? this.hazards.windZone.forceX > 0
+        ? 1
+        : this.hazards.windZone.forceX < 0
+          ? -1
+          : 0
+      : 0;
+    const nextPreview =
+      this.phase === 'relic-draft'
+        ? getNextRoomPreview(this.room + 1, this.selectedNextRoomKind)
+        : null;
     this.onHudUpdate({
       phase: this.phase,
       room: this.room,
+      sector: this.roomConfig.sector,
+      stepInSector: this.roomConfig.stepInSector,
+      roomsPerSector: ARENA.roomsPerSector,
+      roomKind: this.roomConfig.roomKind,
+      roomKindLabel: this.roomConfig.roomKindLabel,
+      biomeId: this.roomConfig.biomeId,
+      biomeLabel: this.roomConfig.biomeLabel,
+      mechanicTag: this.roomConfig.mechanicTag,
+      activeWindDir: windDir,
+      sectorNodeKinds: getSectorNodeKinds(this.roomConfig.sector, this.chosenMidKindForSector),
       bossName: this.boss.name,
       bossSubtitle: this.boss.subtitle,
       bossMechanicHint: this.boss.mechanicHint,
@@ -1033,6 +1083,7 @@ export class GameEngine {
       bossBricksAlive: this.boss.bricksAlive,
       bossBricksTotal: this.boss.totalBricks,
       bossMinionsAlive: this.boss.minionsAlive,
+      bossCoresAlive: this.boss.coresAlive,
       bossMultiBallCharge: this.boss.multiBallChargeRatio,
       bossStunned: this.boss.stunTimer > 0,
       activeBalls: this.balls.length,
@@ -1057,6 +1108,9 @@ export class GameEngine {
       minionsBroken: this.minionsBroken,
       relics: this.relics.summaries,
       draftOptions: this.relics.draftOptions,
+      nextRoomPreview: nextPreview,
+      nextRoomChoices: this.phase === 'relic-draft' ? this.nextRoomChoices : [],
+      selectedNextRoomKind: this.phase === 'relic-draft' ? this.selectedNextRoomKind : null,
       metaUpgrades: this.meta.getUpgradeSnapshots(),
       lastRunReward: this.lastRunReward,
       muted: this.audio.isMuted,

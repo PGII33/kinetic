@@ -35,6 +35,8 @@ export class Ball {
   serveTimer = 0;
   /** Marque la balle comme détruite/hors jeu pour le nettoyage multi-balles. */
   dead = false;
+  /** Compteur anti-blocage horizontal (rebonds muraux consécutifs). */
+  consecutiveWallBounces = 0;
 
   private readonly trail: TrailSample[] = [];
   private readonly maxTrail = 20;
@@ -66,6 +68,7 @@ export class Ball {
     this.shieldFlashTimer = 0;
     this.serveTimer = delay;
     this.dead = false;
+    this.consecutiveWallBounces = 0;
     this.trail.length = 0;
   }
 

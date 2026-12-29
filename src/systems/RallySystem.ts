@@ -34,12 +34,11 @@ export class RallySystem {
     return this.skillCooldown <= 0 && this.energy >= this.getSkillCost(modifiers);
   }
 
-  resetForRun(): void {
+  resetForRun(startingEnergy = 48): void {
     this.rallyCount = 0;
     this.maxRally = 0;
     this.multiplier = 1.0;
-    // Démarre avec assez d'énergie pour tester l'Onde de Choc immédiatement !
-    this.energy = 48;
+    this.energy = Math.max(0, Math.min(this.maxEnergy, startingEnergy));
     this.lastThreshold = 0;
     this.skillCooldown = 0;
   }

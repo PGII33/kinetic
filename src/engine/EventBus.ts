@@ -1,14 +1,12 @@
 import type { Ball } from '../entities/Ball';
 import type { EnemyBoss } from '../entities/EnemyBoss';
 import type { Paddle } from '../entities/Paddle';
-import type { BrickState, MinionState } from './types';
+import type { BrickState, BumperState, MinionState, ShardTargetState } from './types';
 
 /**
  * Contrat strict du bus d'événements Kinetic.
- * Permet de brancher reliques, effets visuels, audio et progression sans coupler la physique.
  */
 export interface KineticEventMap {
-  /** Déclenché à chaque rebond d'une balle sur la raquette du joueur. */
   onPaddleHit: {
     ball: Ball;
     paddle: Paddle;
@@ -19,7 +17,6 @@ export interface KineticEventMap {
     speed: number;
   };
 
-  /** Déclenché lorsqu'un rebond survient dans la fenêtre de parade/smash. */
   onPerfectHit: {
     ball: Ball;
     paddle: Paddle;
@@ -29,7 +26,6 @@ export interface KineticEventMap {
     rallyCount: number;
   };
 
-  /** Déclenché à chaque rebond sur un mur latéral. */
   onWallBounce: {
     ball: Ball;
     side: 'left' | 'right';
@@ -39,20 +35,19 @@ export interface KineticEventMap {
     rallyCount: number;
   };
 
-  /** Déclenché lorsqu'une balle frappe une brique du mur du boss. */
   onBrickHit: {
     ball: Ball;
     brick: BrickState;
     damage: number;
     destroyed: boolean;
     isExplosive: boolean;
+    isCore: boolean;
     isPerfect: boolean;
     isShockwave: boolean;
     x: number;
     y: number;
   };
 
-  /** Déclenché lorsqu'une balle ou une onde frappe une raquette sbire. */
   onMinionHit: {
     minion: MinionState;
     damage: number;
@@ -61,7 +56,27 @@ export interface KineticEventMap {
     y: number;
   };
 
-  /** Déclenché lorsqu'une balle rebondit sur la raquette principale du boss. */
+  onBumperHit: {
+    ball: Ball;
+    bumper: BumperState;
+    x: number;
+    y: number;
+  };
+
+  onBoostGate: {
+    ball: Ball;
+    x: number;
+    y: number;
+  };
+
+  onShardTargetHit: {
+    ball: Ball;
+    target: ShardTargetState;
+    value: number;
+    x: number;
+    y: number;
+  };
+
   onEnemyShieldHit: {
     ball: Ball;
     boss: EnemyBoss;
@@ -71,23 +86,21 @@ export interface KineticEventMap {
     y: number;
   };
 
-  /** Déclenché lorsqu'une balle franchit la ligne de but ennemie : K.O. instantané ! */
   onBossGoalKO: {
     ball: Ball;
     boss: EnemyBoss;
     room: number;
+    reason: 'goal' | 'cores';
     x: number;
     y: number;
   };
 
-  /** Déclenché lorsqu'un boss envoie une balle hostile supplémentaire. */
   onBossSpawnBall: {
     boss: EnemyBoss;
     x: number;
     y: number;
   };
 
-  /** Déclenché lorsqu'un palier de rallye est franchi (5, 10, 15...). */
   onRallyThreshold: {
     rallyCount: number;
     threshold: number;
@@ -95,7 +108,6 @@ export interface KineticEventMap {
     energy: number;
   };
 
-  /** Déclenché lorsque le joueur perd une vie (balle principale ou hostile franchit son but). */
   onPlayerHit: {
     remainingHp: number;
     maxHp: number;
@@ -103,7 +115,6 @@ export interface KineticEventMap {
     previousMultiplier: number;
   };
 
-  /** Déclenché lors de l'activation de la compétence active (onde de choc). */
   onSkillUsed: {
     energySpent: number;
     remainingEnergy: number;
@@ -115,7 +126,6 @@ export interface KineticEventMap {
     stunnedBoss: boolean;
   };
 
-  /** Déclenché lorsque la salle est terminée. */
   onRoomClear: {
     room: number;
     bossName: string;
@@ -133,9 +143,6 @@ interface ListenerEntry {
   scope?: string;
 }
 
-/**
- * Bus d'événements léger et typé avec support de désabonnement par portée (`scope`).
- */
 export class EventBus {
   private readonly listeners = new Map<KineticEventName, Set<ListenerEntry>>();
 

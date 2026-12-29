@@ -3,6 +3,7 @@ import type { EventBus } from '../engine/EventBus';
 import type { Ball } from '../entities/Ball';
 import type { Paddle } from '../entities/Paddle';
 import type { EnemyBoss } from '../entities/EnemyBoss';
+import type { ArenaHazards } from './ArenaHazards';
 import type { RallySystem } from './RallySystem';
 
 export interface ActiveShockwave {
@@ -21,18 +22,15 @@ export interface PhysicsOutcome {
   playerLostLife: boolean;
   bossDefeated: boolean;
   scoreDelta: number;
+  shardsGained: number;
   bricksBroken: number;
   minionsBroken: number;
   koBall: Ball | null;
 }
 
 /**
- * Système physique multi-balles sous-échantillonné (sub-stepping) :
- * - Aucun tunneling même à très haute vitesse
- * - Collisions cercle-AABB précises sur le mur de briques cassables
- * - Perforation de briques sur balles chargées par Onde de Choc / Perfect Hit
- * - Collisions sur les raquettes sbires (avec PV et étourdissement)
- * - BUT ENNEMI (ligne supérieure) = K.O. INSTANTANÉ du boss !
+ * Système physique multi-balles sous-échantillonné avec modificateurs d'arène
+ * (bumpers, porte turbo, zone de vent, cibles ◇), briques cassables, sbires et K.O.
  */
 export class PhysicsSystem {
   private readonly maxBounceAngleRad = 1.04;
@@ -43,6 +41,7 @@ export class PhysicsSystem {
     balls: Ball[],
     paddle: Paddle,
     boss: EnemyBoss,
+    hazards: ArenaHazards,
     rally: RallySystem,
     events: EventBus,
     modifiers: RelicModifiers,
@@ -55,12 +54,13 @@ export class PhysicsSystem {
       playerLostLife: false,
       bossDefeated: false,
       scoreDelta: 0,
+      shardsGained: 0,
       bricksBroken: 0,
       minionsBroken: 0,
       koBall: null,
     };
 
-    // 1. Mise à jour des ondes de choc actives (touchent TOUTES les balles dans le dôme)
+    // 1. Ondes de choc actives
     for (let i = activeShockwaves.length - 1; i >= 0; i--) {
       const wave = activeShockwaves[i];
       if (!wave) continue;
@@ -83,18 +83,18 @@ export class PhysicsSystem {
         }
       }
 
-      // Les sbires proches (rare si très bas) peuvent aussi prendre 1 dégât
       for (const minion of boss.minions) {
         if (minion.hp <= 0 || wave.hitMinionIds.has(minion.id)) continue;
         const dist = Math.hypot(minion.x - wave.x, minion.y - wave.y);
         if (dist <= wave.radius + minion.width * 0.45) {
           wave.hitMinionIds.add(minion.id);
-          const destroyed = boss.damageMinion(minion, 1 + modifiers.minionBonusDamage);
+          const dmg = 1 + modifiers.minionBonusDamage;
+          const destroyed = boss.damageMinion(minion, dmg);
           minion.stunTimer = Math.max(minion.stunTimer, 1.4);
           if (destroyed) outcome.minionsBroken += 1;
           events.emit('onMinionHit', {
             minion,
-            damage: 1 + modifiers.minionBonusDamage,
+            damage: dmg,
             destroyed,
             x: minion.x,
             y: minion.y,
@@ -147,11 +147,20 @@ export class PhysicsSystem {
         ball.x += ball.vx * subDt;
         ball.y += ball.vy * subDt;
 
-        // Murs latéraux
+        // Hazards d'arène (vent, bumpers, porte turbo, cibles ◇)
+        const gained = hazards.applyToBallSubstep(ball, subDt, rally, events);
+        if (gained > 0) {
+          outcome.shardsGained += gained;
+          outcome.scoreDelta += Math.round(60 * rally.multiplier);
+        }
+
+        // Murs latéraux (+ garde-fou anti-boucle horizontale)
         if (ball.x - ball.radius <= ARENA.wallX) {
           ball.x = ARENA.wallX + ball.radius;
           ball.vx = Math.abs(ball.vx);
           ball.spin *= 0.85;
+          ball.consecutiveWallBounces += 1;
+          this.ensureVerticalProgress(ball);
           rally.registerBounce(events, modifiers, 'wall');
           events.emit('onWallBounce', {
             ball,
@@ -165,6 +174,8 @@ export class PhysicsSystem {
           ball.x = ARENA.width - ARENA.wallX - ball.radius;
           ball.vx = -Math.abs(ball.vx);
           ball.spin *= 0.85;
+          ball.consecutiveWallBounces += 1;
+          this.ensureVerticalProgress(ball);
           rally.registerBounce(events, modifiers, 'wall');
           events.emit('onWallBounce', {
             ball,
@@ -185,6 +196,7 @@ export class PhysicsSystem {
           ball.x - ball.radius <= paddle.right + 3
         ) {
           ball.y = paddle.top - ball.radius - 0.5;
+          ball.consecutiveWallBounces = 0;
           const impactFactor = Math.max(-1, Math.min(1, (ball.x - paddle.x) / (paddle.width * 0.5)));
           const isPerfect = paddle.isParryActive;
           const previousSpin = ball.spin;
@@ -242,7 +254,7 @@ export class PhysicsSystem {
           break;
         }
 
-        // Collision avec les raquettes sbires (avec leurs propres PV !)
+        // Collision raquettes sbires
         let hitMinion = false;
         for (const minion of boss.minions) {
           if (minion.hp <= 0) continue;
@@ -301,8 +313,9 @@ export class PhysicsSystem {
         }
         if (hitMinion) break;
 
-        // Collision avec la raquette principale du boss
+        // Collision raquette principale du boss (uniquement si présente)
         if (
+          boss.hasMainPaddle &&
           ball.vy < 0 &&
           ball.y - ball.radius <= boss.bottom &&
           ball.y + ball.radius >= boss.top - 5 &&
@@ -321,7 +334,6 @@ export class PhysicsSystem {
           const wasShockwave = ball.isShockwaveCharged;
 
           if (wasShockwave) {
-            // Identité forte de l'Onde de Choc : étourdit et repousse le bouclier du boss !
             boss.stun(1.0 + modifiers.shockwaveStunBonus);
             outcome.scoreDelta += Math.round(60 * rally.multiplier);
           } else {
@@ -353,17 +365,35 @@ export class PhysicsSystem {
           break;
         }
 
-        // Collision avec le mur de briques cassables (derrière la raquette du boss !)
+        // Collision mur de briques / noyaux
         const brickResult = this.handleBrickCollision(ball, boss, modifiers, rally, events);
         if (brickResult.hit) {
           outcome.bricksBroken += brickResult.destroyedCount;
           outcome.scoreDelta += brickResult.scoreDelta;
+
+          // Objectif alternatif des salles COFFRE : casser tous les noyaux ◇ dorés !
+          if (boss.hasCoresObjective && boss.coresAlive === 0) {
+            boss.triggerKO(ball.x);
+            outcome.bossDefeated = true;
+            outcome.koBall = ball;
+            outcome.scoreDelta += Math.round(320 * room * rally.multiplier * 0.65);
+            events.emit('onBossGoalKO', {
+              ball,
+              boss,
+              room,
+              reason: 'cores',
+              x: ball.x,
+              y: ball.y,
+            });
+            break;
+          }
+
           if (!brickResult.pierced) {
             break;
           }
         }
 
-        // Zone de but ennemie : K.O. INSTANTANÉ !
+        // Zone de but ennemie : victoire instantanée / K.O. !
         if (ball.vy < 0 && ball.y - ball.radius <= ARENA.goalTopY) {
           ball.y = ARENA.goalTopY + ball.radius + 1;
           boss.triggerKO(ball.x);
@@ -375,6 +405,7 @@ export class PhysicsSystem {
             ball,
             boss,
             room,
+            reason: 'goal',
             x: ball.x,
             y: ARENA.goalTopY,
           });
@@ -435,9 +466,14 @@ export class PhysicsSystem {
       dmg = 2 + Math.min(2, modifiers.perfectBrickDamageBonus);
     }
 
-    const { destroyed, chainHits } = boss.damageBrick(hitBrick, dmg);
+    const { destroyed, chainHits } = boss.damageBrick(
+      hitBrick,
+      dmg,
+      modifiers.explosiveDamageBonus,
+    );
+    ball.consecutiveWallBounces = 0;
     let destroyedCount = destroyed ? 1 : 0;
-    let scoreDelta = Math.round((destroyed ? 55 : 22) * rally.multiplier);
+    let scoreDelta = Math.round((destroyed ? (hitBrick.kind === 'core' ? 120 : 55) : 22) * rally.multiplier);
 
     events.emit('onBrickHit', {
       ball,
@@ -445,6 +481,7 @@ export class PhysicsSystem {
       damage: dmg,
       destroyed,
       isExplosive: hitBrick.kind === 'explosive',
+      isCore: hitBrick.kind === 'core',
       isPerfect: wasPerfect,
       isShockwave: wasShockwave,
       x: hitBrick.x + hitBrick.width * 0.5,
@@ -460,6 +497,7 @@ export class PhysicsSystem {
         damage: 1,
         destroyed: ch.destroyed,
         isExplosive: false,
+        isCore: ch.brick.kind === 'core',
         isPerfect: false,
         isShockwave: false,
         x: ch.brick.x + ch.brick.width * 0.5,
@@ -467,14 +505,12 @@ export class PhysicsSystem {
       });
     }
 
-    // Perforation : une balle avec `pierceBricksLeft > 0` traverse la brique détruite !
     if (destroyed && ball.pierceBricksLeft > 0) {
       ball.pierceBricksLeft -= 1;
       rally.registerBounce(events, modifiers, 'brick');
       return { hit: true, pierced: true, destroyedCount, scoreDelta };
     }
 
-    // Sinon rebond classique cercle-AABB
     const dx = ball.x - closestX;
     const dy = ball.y - closestY;
     if (Math.abs(dx) > Math.abs(dy)) {
@@ -485,7 +521,6 @@ export class PhysicsSystem {
       ball.y += Math.sign(dy || 1) * 1.5;
     }
 
-    // Une balle qui rebondit sur une brique perd sa charge explosive/perforante
     ball.isPerfectCharged = false;
     ball.isShockwaveCharged = false;
     ball.pierceBricksLeft = 0;
@@ -502,15 +537,20 @@ export class PhysicsSystem {
     modifiers: RelicModifiers,
     roomBaseSpeed: number,
   ): void {
-    // Vise intelligemment la brèche la plus ouverte (ou le côté opposé au boss)
     const aliveBricks = boss.bricks.filter((b) => b.hp > 0);
-    let targetX = boss.x > ARENA.width * 0.5 ? ARENA.width * 0.22 : ARENA.width * 0.78;
-    if (aliveBricks.length > 0 && aliveBricks.length < boss.totalBricks) {
-      // Cherche une brique explosive ou le côté le moins protégé
-      const explosive = aliveBricks.find((b) => b.kind === 'explosive');
-      if (explosive) {
-        targetX = explosive.x + explosive.width * 0.5;
-      } else {
+    let targetX = boss.hasMainPaddle
+      ? boss.x > ARENA.width * 0.5
+        ? ARENA.width * 0.22
+        : ARENA.width * 0.78
+      : ARENA.width * 0.5;
+
+    if (aliveBricks.length > 0) {
+      const priority =
+        aliveBricks.find((b) => b.kind === 'core') ??
+        aliveBricks.find((b) => b.kind === 'explosive');
+      if (priority) {
+        targetX = priority.x + priority.width * 0.5;
+      } else if (aliveBricks.length < boss.totalBricks) {
         const leftCount = aliveBricks.filter((b) => b.x + b.width * 0.5 < ARENA.width * 0.5).length;
         const rightCount = aliveBricks.length - leftCount;
         targetX = leftCount <= rightCount ? ARENA.width * 0.2 : ARENA.width * 0.8;
@@ -527,8 +567,28 @@ export class PhysicsSystem {
 
     ball.spin = 0;
     ball.isShockwaveCharged = true;
-    ball.pierceBricksLeft = Math.max(ball.pierceBricksLeft, 1 + Math.min(1, modifiers.shockwavePierceBonus));
+    ball.pierceBricksLeft = Math.max(
+      ball.pierceBricksLeft,
+      1 + Math.min(1, modifiers.shockwavePierceBonus),
+    );
     ball.setVelocityFromAngle(boostedSpeed, targetAngle, -1);
+    ball.consecutiveWallBounces = 0;
     rally.registerBounce(events, modifiers, 'skill');
+  }
+
+  private ensureVerticalProgress(ball: Ball): void {
+    const speed = ball.speed;
+    if (speed < 10) return;
+    // Si la balle rebondit trop de fois sur les murs sans rien toucher, force un angle net
+    if (ball.consecutiveWallBounces >= 4 || Math.abs(ball.vy) < speed * 0.28) {
+      const dirY = Math.sign(ball.vy) || 1;
+      const minVy = speed * 0.42;
+      ball.vy = dirY * Math.max(Math.abs(ball.vy), minVy);
+      const rem = Math.max(0, speed * speed - ball.vy * ball.vy);
+      ball.vx = (Math.sign(ball.vx) || 1) * Math.sqrt(rem);
+      if (ball.consecutiveWallBounces >= 4) {
+        ball.consecutiveWallBounces = 0;
+      }
+    }
   }
 }

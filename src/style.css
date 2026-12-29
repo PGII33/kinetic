@@ -86,6 +86,7 @@ body {
 
 .hud.is-hidden {
   opacity: 0;
+  visibility: hidden;
 }
 
 .hud-top {
@@ -112,6 +113,150 @@ body {
   display: flex;
   gap: 6px;
   align-items: center;
+}
+
+.hud-sector {
+  color: var(--white);
+  font-weight: 800;
+}
+
+.sector-nodes {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 2px;
+}
+
+.s-node {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(248, 250, 252, 0.32);
+  background: transparent;
+}
+
+.s-node.kind-boss {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  transform: rotate(45deg);
+  border-color: rgba(251, 113, 133, 0.65);
+}
+
+.s-node.is-done {
+  background: var(--ally);
+  border-color: var(--ally);
+}
+
+.s-node.is-now {
+  background: var(--orange);
+  border-color: var(--orange);
+  box-shadow: 0 0 8px rgba(249, 115, 22, 0.7);
+}
+
+.room-kind-pill {
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(34, 211, 238, 0.5);
+  color: var(--cyan);
+  background: rgba(13, 15, 20, 0.75);
+}
+
+.room-kind-pill.kind-breach { border-color: rgba(249, 115, 22, 0.65); color: var(--orange); }
+.room-kind-pill.kind-swarm { border-color: rgba(56, 189, 248, 0.65); color: #38bdf8; }
+.room-kind-pill.kind-vault { border-color: rgba(250, 204, 21, 0.65); color: var(--shard); }
+.room-kind-pill.kind-elite { border-color: rgba(250, 204, 21, 0.65); color: var(--shard); }
+.room-kind-pill.kind-boss { border-color: rgba(251, 113, 133, 0.75); color: var(--danger); }
+
+.next-room-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(34, 211, 238, 0.4);
+  background: rgba(13, 15, 20, 0.72);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--white);
+}
+
+.next-room-pill.kind-breach { border-color: rgba(249, 115, 22, 0.55); }
+.next-room-pill.kind-vault { border-color: rgba(250, 204, 21, 0.55); }
+.next-room-pill.kind-elite { border-color: rgba(250, 204, 21, 0.55); }
+.next-room-pill.kind-boss { border-color: rgba(251, 113, 133, 0.65); }
+
+.next-tag {
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.route-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.route-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.route-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(13, 15, 20, 0.72);
+  color: var(--muted);
+  cursor: pointer;
+  font-family: var(--mono);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+}
+
+.route-btn strong {
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  color: var(--white);
+}
+
+.route-btn span {
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+}
+
+.route-btn.is-selected {
+  color: var(--white);
+  background: rgba(34, 211, 238, 0.12);
+  border-color: var(--cyan);
+  box-shadow: 0 0 14px rgba(34, 211, 238, 0.25);
+}
+
+.route-btn.kind-breach.is-selected {
+  border-color: var(--orange);
+  background: rgba(249, 115, 22, 0.14);
+  box-shadow: 0 0 14px rgba(249, 115, 22, 0.25);
+}
+
+.route-btn.kind-vault.is-selected {
+  border-color: var(--shard);
+  background: rgba(250, 204, 21, 0.12);
+  box-shadow: 0 0 14px rgba(250, 204, 21, 0.22);
+}
+
+.route-btn.kind-swarm.is-selected {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.24);
 }
 
 .hud-sep {
@@ -945,6 +1090,15 @@ body {
 @media (max-width: 460px) {
   .guide-grid {
     grid-template-columns: 1fr;
+  }
+
+  .modal {
+    padding: 18px 16px;
+    gap: 11px;
+  }
+
+  .upgrade-card {
+    padding: 8px 10px;
   }
 
   .hud-boss-name {

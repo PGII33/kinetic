@@ -42,6 +42,23 @@ export class AudioSynth {
     this.tone('square', 660, 420, 0.06, 0.06);
   }
 
+  playBumperHit(): void {
+    this.tone('triangle', 680, 1180, 0.08, 0.12);
+    this.tone('sine', 960, 440, 0.1, 0.07);
+  }
+
+  playBoostGate(): void {
+    this.tone('sawtooth', 260, 920, 0.16, 0.1);
+    this.tone('sine', 520, 1240, 0.18, 0.08);
+  }
+
+  playShardPickup(): void {
+    this.tone('sine', 880, 1320, 0.09, 0.1);
+    setTimeout(() => {
+      this.tone('triangle', 1320, 1760, 0.12, 0.08);
+    }, 45);
+  }
+
   playBrickHit(destroyed: boolean, explosive: boolean): void {
     if (explosive && destroyed) {
       this.tone('sawtooth', 220, 58, 0.28, 0.17);

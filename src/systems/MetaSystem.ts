@@ -52,6 +52,15 @@ export const META_UPGRADES: ReadonlyArray<MetaUpgradeDef> = [
     formatBonus: (lvl) => `+${lvl * 12}% ÉN.`,
   },
   {
+    id: 'startingEnergy',
+    name: 'Départ Turbo',
+    shortDesc: 'Augmente la réserve d’énergie dès le début de chaque run.',
+    maxLevel: 3,
+    costs: [20, 50, 90],
+    accent: 'orange',
+    formatBonus: (lvl) => `${Math.min(100, 48 + lvl * 17)}% départ`,
+  },
+  {
     id: 'shockwavePower',
     name: 'Onde Étendue',
     shortDesc: 'Augmente le rayon de l’Onde et réduit son coût.',
@@ -93,6 +102,7 @@ function createDefaultMetaState(): MetaState {
       paddleWidth: 0,
       parryWindow: 0,
       energyGain: 0,
+      startingEnergy: 0,
       shockwavePower: 0,
       shardGain: 0,
     },
@@ -146,6 +156,10 @@ export class MetaSystem {
     return this.state.upgrades.energyGain * 0.12;
   }
 
+  get startingEnergy(): number {
+    return Math.min(100, 48 + this.state.upgrades.startingEnergy * 17);
+  }
+
   get shockwaveRadiusBonus(): number {
     return this.state.upgrades.shockwavePower * 14;
   }
@@ -191,7 +205,7 @@ export class MetaSystem {
   }
 
   calculateRoomClearShards(room: number): number {
-    const base = 10 + room * 5 + (room % 5 === 0 ? 18 : 0);
+    const base = 10 + room * 4;
     return Math.round(base * this.shardMultiplier);
   }
 

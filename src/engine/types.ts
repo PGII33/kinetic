@@ -42,6 +42,7 @@ export const ARENA = {
   rallyThresholdStep: 5,
   maxMultiplierCap: 5.25,
   maxRelicHudSlots: 6,
+  roomsPerSector: 4,
 } as const;
 
 export const PALETTE = {
@@ -58,6 +59,7 @@ export const PALETTE = {
   danger: '#fb7185',
   ally: '#34d399',
   shard: '#facc15',
+  violet: '#a78bfa',
 } as const;
 
 export type GamePhase =
@@ -71,14 +73,19 @@ export type GamePhase =
 
 export type BallKind = 'main' | 'ally' | 'hostile';
 
+export type RoomKind = 'duel' | 'breach' | 'swarm' | 'vault' | 'elite' | 'boss';
+
+export type BiomeId = 'nexus' | 'foundry' | 'bio' | 'observatory' | 'citadel';
+
 export type BossArchetype =
+  | 'guardian'
   | 'sentinel'
   | 'fortress'
   | 'swarm'
   | 'multiball'
   | 'sovereign';
 
-export type BrickKind = 'normal' | 'armored' | 'explosive';
+export type BrickKind = 'normal' | 'armored' | 'explosive' | 'core';
 
 export interface BrickState {
   id: number;
@@ -109,6 +116,54 @@ export interface MinionState {
   patrolPhase: number;
 }
 
+export interface BumperState {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  hitFlash: number;
+  pulseOffset: number;
+}
+
+export interface BoostGateState {
+  id: number;
+  x: number; // centre X
+  y: number; // centre Y
+  width: number;
+  height: number;
+  vx: number;
+  minX: number;
+  maxX: number;
+  flash: number;
+}
+
+export interface WindZoneState {
+  id: number;
+  y: number; // haut de la bande
+  height: number;
+  forceX: number; // accélération horizontale (px/s²)
+  flipTimer: number;
+  flipInterval: number; // 0 = constant
+}
+
+export interface ShardTargetState {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  alive: boolean;
+  value: number;
+  phase: number;
+}
+
+export interface HazardBlueprint {
+  bumperLayout: 'none' | 'sides' | 'triangle' | 'twin-mid' | 'pinball';
+  hasBoostGate: boolean;
+  windForce: number; // 0 = pas de vent
+  windFlipInterval: number;
+  shardTargetCount: number;
+}
+
 export interface Vec2 {
   x: number;
   y: number;
@@ -116,26 +171,38 @@ export interface Vec2 {
 
 export interface RoomConfig {
   room: number;
+  sector: number;
+  stepInSector: number; // 1..4
+  roomKind: RoomKind;
+  roomKindLabel: string;
+  biomeId: BiomeId;
+  biomeLabel: string;
   tier: number;
   archetype: BossArchetype;
   bossName: string;
   bossSubtitle: string;
   bossMechanicHint: string;
+  hasMainPaddle: boolean;
   enemyPaddleWidth: number;
   enemySpeed: number;
   enemyReaction: number;
   enemySpinPower: number;
   enemyErrorMargin: number;
   baseBallSpeed: number;
+  brickPattern: 'none' | 'row' | 'fortress' | 'pyramid' | 'checker' | 'arch' | 'vault';
   brickRows: number;
   brickCols: number;
   armoredChance: number;
   explosiveCount: number;
   minionCount: number;
+  minionRows: number; // 1 ou 2 rangées
   minionHp: number;
   minionWidth: number;
   multiBallInterval: number; // 0 = désactivé
   maxHostileBalls: number;
+  hazards: HazardBlueprint;
+  shardBonus: number;
+  mechanicTag: string;
 }
 
 export interface RelicModifiers {
@@ -151,9 +218,12 @@ export interface RelicModifiers {
   rallySpeedBonus: number;
   maxMultiplierBonus: number;
   minionBonusDamage: number;
-  allyBallOnPerfectChance: number; // 0 = off, >0 = nb de parfaits requis? On utilise un compteur dédié
+  allyBallOnPerfectChance: number;
   allyBallsPerTrigger: number;
   healEveryRooms: number;
+  explosiveDamageBonus: number;
+  fluxShardBonus: boolean;
+  spawnAllyOnObjectiveBreak: boolean;
 }
 
 export interface RelicDefinition {
@@ -172,6 +242,7 @@ export interface RelicContext {
   modifiers: RelicModifiers;
   healPlayer: (amount: number) => void;
   addEnergy: (amount: number) => void;
+  awardShards: (amount: number, x: number, y: number) => void;
   spawnAllyBall: (x: number, y: number) => boolean;
   damageNearestBrick: (amount: number, label: string) => boolean;
   pulseScreen: (strength: number, color: string) => void;
@@ -216,6 +287,7 @@ export type MetaUpgradeId =
   | 'paddleWidth'
   | 'parryWindow'
   | 'energyGain'
+  | 'startingEnergy'
   | 'shockwavePower'
   | 'shardGain';
 
@@ -251,9 +323,29 @@ export interface RunRewardSummary {
   isNewBestRoom: boolean;
 }
 
+export interface NextRoomPreview {
+  room: number;
+  sector: number;
+  roomKind: RoomKind;
+  roomKindLabel: string;
+  biomeLabel: string;
+  name: string;
+  mechanicTag: string;
+}
+
 export interface HudSnapshot {
   phase: GamePhase;
   room: number;
+  sector: number;
+  stepInSector: number;
+  roomsPerSector: number;
+  roomKind: RoomKind;
+  roomKindLabel: string;
+  biomeId: BiomeId;
+  biomeLabel: string;
+  mechanicTag: string;
+  activeWindDir: -1 | 0 | 1;
+  sectorNodeKinds: RoomKind[];
   bossName: string;
   bossSubtitle: string;
   bossMechanicHint: string;
@@ -261,7 +353,8 @@ export interface HudSnapshot {
   bossBricksAlive: number;
   bossBricksTotal: number;
   bossMinionsAlive: number;
-  bossMultiBallCharge: number; // 0..1 si le boss prépare une balle hostile
+  bossCoresAlive: number;
+  bossMultiBallCharge: number;
   bossStunned: boolean;
   activeBalls: number;
   playerHp: number;
@@ -285,6 +378,9 @@ export interface HudSnapshot {
   minionsBroken: number;
   relics: ActiveRelicSummary[];
   draftOptions: DraftOption[];
+  nextRoomPreview: NextRoomPreview | null;
+  nextRoomChoices: NextRoomPreview[];
+  selectedNextRoomKind: RoomKind | null;
   metaUpgrades: MetaUpgradeSnapshot[];
   lastRunReward: RunRewardSummary | null;
   muted: boolean;

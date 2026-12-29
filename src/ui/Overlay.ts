@@ -1,4 +1,4 @@
-import type { HudSnapshot, MetaUpgradeId } from '../engine/types';
+import type { HudSnapshot, MetaUpgradeId, RoomKind } from '../engine/types';
 
 export interface OverlayCallbacks {
   onStart: () => void;
@@ -6,6 +6,7 @@ export interface OverlayCallbacks {
   onRestart: () => void;
   onReturnTitle: () => void;
   onSelectRelic: (id: string) => void;
+  onSelectNextRoom: (kind: RoomKind) => void;
   onOpenShop: (from: 'title' | 'gameover' | 'paused') => void;
   onOpenGuide: (from: 'title' | 'paused') => void;
   onCloseSub: () => void;
@@ -13,13 +14,7 @@ export interface OverlayCallbacks {
 }
 
 /**
- * Écrans superposés clairs et orientés joueur :
- * - Titre (pitch 3 étapes limpide + accès Forge & Guide)
- * - Forge (boutique d'améliorations permanentes avec Éclats ◇)
- * - Guide (explication visuelle des briques, balles, Parade vs Onde)
- * - Pause (avec détail des reliques actives)
- * - Draft de reliques (cartes propres sans jargon technique, option Réparation +1 PV)
- * - Fin de run (bilan des Éclats gagnés + accès direct à la Forge)
+ * Écrans superposés clairs et orientés joueur.
  */
 export class Overlay {
   readonly element: HTMLElement;
@@ -35,6 +30,8 @@ export class Overlay {
   update(snap: HudSnapshot): void {
     if (snap.phase === 'playing') {
       this.element.classList.remove('is-visible');
+      this.element.setAttribute('aria-hidden', 'true');
+      this.element.innerHTML = '';
       this.lastRenderKey = 'playing';
       return;
     }
@@ -46,6 +43,8 @@ export class Overlay {
       snap.playerMaxHp,
       snap.bestScore,
       snap.bestRoom,
+      snap.nextRoomPreview?.room ?? '',
+      snap.selectedNextRoomKind ?? '',
       snap.draftOptions.map((o) => `${o.id}:${o.currentStacks}`).join(','),
       snap.metaUpgrades.map((u) => `${u.id}:${u.level}:${u.canAfford ? 1 : 0}`).join(','),
       snap.relics.map((r) => `${r.id}:${r.stacks}`).join(','),
@@ -57,6 +56,7 @@ export class Overlay {
     }
     this.lastRenderKey = renderKey;
     this.element.classList.add('is-visible');
+    this.element.setAttribute('aria-hidden', 'false');
 
     switch (snap.phase) {
       case 'title':
@@ -93,15 +93,15 @@ export class Overlay {
         <div class="pitch-steps">
           <div class="pitch-step">
             <span class="step-num">1</span>
-            <div><strong>Casse le mur</strong> — brise les briques et les sbires</div>
+            <div><strong>Enchaîne les secteurs</strong> — Duels, Brèches, Essaims, Coffres, Élites &amp; Boss</div>
           </div>
           <div class="pitch-step">
             <span class="step-num">2</span>
-            <div><strong>Marque = K.O.</strong> — touche la ligne <span class="hl-cyan">cyan</span> pour tuer le boss</div>
+            <div><strong>Marque = Victoire</strong> — traverse le mur et touche la ligne de but</div>
           </div>
           <div class="pitch-step">
             <span class="step-num">3</span>
-            <div><strong>Évolue</strong> — gagne des <span class="hl-shard">◇ Éclats</span> et renforce-toi à la Forge</div>
+            <div><strong>Évolue</strong> — dépense tes <span class="hl-shard">◇ Éclats</span> à la Forge entre les runs</div>
           </div>
         </div>
 
@@ -192,28 +192,28 @@ export class Overlay {
 
         <div class="guide-grid">
           <div class="guide-card">
-            <strong class="hl-cyan">BUT = K.O. INSTANTANÉ</strong>
-            <span>Pas de barre de PV boss : si une balle franchit la ligne cyan tout en haut, le boss meurt sur le coup.</span>
+            <strong class="hl-cyan">4 SALLES PAR SECTEUR</strong>
+            <span><strong>Duel</strong> → <strong>Brèche</strong> (casse-brique), <strong>Essaim</strong> (sbires) ou <strong>Coffre</strong> (3 noyaux ◇) → <strong>Élite</strong> → <strong>Boss</strong>.</span>
+          </div>
+          <div class="guide-card">
+            <strong class="hl-shard">ÉLÉMENTS D’ARÈNE</strong>
+            <span><strong>Bumpers violets</strong> (rebond + énergie), <strong>Porte Turbo</strong> (perce 1 brique), <strong>Flux latéral</strong> (déviation), <strong>Cibles ◇</strong> (bonus Éclats).</span>
           </div>
           <div class="guide-card">
             <strong class="hl-orange">PARADE / SMASH (Espace · Clic G)</strong>
-            <span>Fenêtre courte de timing. Annule la courbe ennemie, accélère la balle et inflige 2 dégâts aux briques.</span>
+            <span>Timing court : annule courbe et vent, accélère la balle et inflige 2 dégâts aux briques.</span>
           </div>
           <div class="guide-card">
             <strong class="hl-orange">ONDE DE CHOC (Shift · Clic D)</strong>
-            <span>Renvoie <strong>toutes</strong> les balles d’un coup vers une brèche, leur permet de <strong>percer</strong> les briques et d’<strong>étourdir</strong> le boss.</span>
+            <span>Renvoie <strong>toutes</strong> les balles vers une brèche, leur permet de <strong>percer</strong> les briques et d’<strong>étourdir</strong> le boss.</span>
           </div>
           <div class="guide-card">
-            <strong>BRIQUES &amp; SBIRES</strong>
-            <span>Cyan = fragile (1) · Blanche = blindée (2–3) · Orange ✦ = explosive en chaîne · Raquettes sbires = ont leurs propres PV.</span>
+            <strong>BRIQUES &amp; NOYAUX</strong>
+            <span>Cyan = fragile · Blanche = blindée (2–3 PV) · Orange ✦ = explosive · Or ◇ = noyau de Coffre.</span>
           </div>
           <div class="guide-card">
             <strong>CODES COULEUR BALLES</strong>
-            <span>Blanche = principale (-1 PV si ratée) · <span class="hl-ally">Verte = alliée</span> (aucune perte de PV) · <span class="hl-danger">Rose = hostile</span> (boss multi-balles).</span>
-          </div>
-          <div class="guide-card">
-            <strong>CONTRÔLES</strong>
-            <span>Souris, Q/D, ←/→ ou glissement tactile. Glisser la raquette pendant l’impact ajoute de l’effet courbe (spin).</span>
+            <span>Blanche = principale (-1 PV) · <span class="hl-ally">Verte = alliée</span> (gratuite) · <span class="hl-danger">Rose = hostile</span> (boss multi-balles).</span>
           </div>
         </div>
 
@@ -244,7 +244,7 @@ export class Overlay {
 
     this.element.innerHTML = `
       <div class="modal modal-wide modal-scroll">
-        <div class="eyebrow">SALLE ${String(snap.room).padStart(2, '0')} · ${snap.bossName}</div>
+        <div class="eyebrow">SECTEUR ${snap.sector} · ${snap.biomeLabel}</div>
         <h2 class="modal-heading">PAUSE</h2>
         <div class="pause-relics-box">
           <div class="hud-label">RELIQUES ACTIVES (${snap.relics.length})</div>
@@ -268,6 +268,8 @@ export class Overlay {
   }
 
   private renderRelicDraft(snap: HudSnapshot): void {
+    const next = snap.nextRoomPreview;
+    const choices = snap.nextRoomChoices;
     const cards = snap.draftOptions
       .map((opt) => {
         const lvlLabel = opt.isRepair
@@ -286,17 +288,50 @@ export class Overlay {
       })
       .join('');
 
+    const routeSection =
+      choices.length > 0
+        ? `<div class="route-picker">
+             <div class="hud-label">CHOISIS TA PROCHAINE SALLE</div>
+             <div class="route-grid">
+               ${choices
+                 .map((c) => {
+                   const active = c.roomKind === snap.selectedNextRoomKind;
+                   return `
+                     <button type="button" class="route-btn kind-${c.roomKind} ${active ? 'is-selected' : ''}" data-next-kind="${c.roomKind}">
+                       <strong>${c.roomKindLabel}</strong>
+                       <span>${c.mechanicTag}</span>
+                     </button>
+                   `;
+                 })
+                 .join('')}
+             </div>
+           </div>`
+        : next
+          ? `<div class="next-room-pill kind-${next.roomKind}">
+               <span>SUIVANT : <strong>${next.roomKindLabel}</strong> · ${next.name}</span>
+               <span class="next-tag">${next.mechanicTag} · ${next.biomeLabel}</span>
+             </div>`
+          : `<p class="lead-compact">Tous les bonus sont plafonnés pour garder des duels tactiques.</p>`;
+
     this.element.innerHTML = `
       <div class="modal modal-wide modal-scroll">
         <div class="title-top-row">
-          <span class="eyebrow hl-cyan">SALLE ${String(snap.room).padStart(2, '0')} VAINCUE</span>
+          <span class="eyebrow hl-cyan">${snap.roomKindLabel} ${String(snap.room).padStart(2, '0')} VAINCUE</span>
           <span class="shard-pill">◇ ${snap.shards}</span>
         </div>
         <h2 class="modal-heading">CHOISIR UN BONUS</h2>
-        <p class="lead-compact">Tous les bonus sont plafonnés pour garder des duels tactiques.</p>
+        ${routeSection}
         <div class="relic-grid">${cards}</div>
       </div>
     `;
+
+    this.element.querySelectorAll<HTMLButtonElement>('[data-next-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        btn.blur();
+        const kind = btn.dataset.nextKind as RoomKind | undefined;
+        if (kind) this.callbacks.onSelectNextRoom(kind);
+      });
+    });
 
     this.element.querySelectorAll<HTMLButtonElement>('[data-relic-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -313,7 +348,7 @@ export class Overlay {
 
     this.element.innerHTML = `
       <div class="modal modal-wide">
-        <div class="eyebrow hl-danger">COQUE DÉTRUITE</div>
+        <div class="eyebrow hl-danger">COQUE DÉTRUITE · SECTEUR ${snap.sector}</div>
         <h2 class="modal-heading">FIN DE RUN</h2>
 
         ${

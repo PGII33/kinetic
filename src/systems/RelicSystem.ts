@@ -33,6 +33,9 @@ export function createDefaultModifiers(meta?: {
     allyBallOnPerfectChance: 0,
     allyBallsPerTrigger: 0,
     healEveryRooms: 0,
+    explosiveDamageBonus: 0,
+    fluxShardBonus: false,
+    spawnAllyOnObjectiveBreak: false,
   };
 }
 
@@ -227,6 +230,86 @@ const RELIC_POOL: ReadonlyArray<RelicDefinition> = [
         },
         'relics',
       );
+    },
+  },
+  {
+    id: 'flux-magnet',
+    name: 'Aimant à Flux',
+    shortCode: 'AF',
+    tag: 'ARÈNE',
+    description:
+      'Bumpers & Porte Turbo : +10 Énergie et +1 ◇ Éclat bonus (max 4 par salle).',
+    accent: 'cyan',
+    maxStacks: 1,
+    apply: (ctx: RelicContext) => {
+      ctx.modifiers.fluxShardBonus = true;
+      let roomShards = 0;
+      const grant = (x: number, y: number): void => {
+        ctx.addEnergy(10);
+        if (roomShards < 4) {
+          roomShards += 1;
+          ctx.awardShards(1, x, y);
+        }
+      };
+      const u1 = ctx.events.on('onBumperHit', ({ x, y }) => grant(x, y), 'relics');
+      const u2 = ctx.events.on('onBoostGate', ({ x, y }) => grant(x, y), 'relics');
+      const u3 = ctx.events.on('onRoomClear', () => {
+        roomShards = 0;
+      }, 'relics');
+      return () => {
+        u1();
+        u2();
+        u3();
+      };
+    },
+  },
+  {
+    id: 'deflagration',
+    name: 'Déflagration',
+    shortCode: 'DF',
+    tag: 'EXPLOSION',
+    description:
+      'Les briques explosives ✦ déclenchent un rayon élargi et infligent +1 dégât aux briques blindées voisines.',
+    accent: 'orange',
+    maxStacks: 1,
+    apply: (ctx: RelicContext) => {
+      ctx.modifiers.explosiveDamageBonus = 1;
+      return () => {};
+    },
+  },
+  {
+    id: 'solar-echo',
+    name: 'Écho Solaire',
+    shortCode: 'ES',
+    tag: 'OBJECTIF',
+    description:
+      'Détruire un Sbire ou un Noyau ◇ libère une balle alliée verte (max 3 actives).',
+    accent: 'ally',
+    maxStacks: 1,
+    apply: (ctx: RelicContext) => {
+      ctx.modifiers.spawnAllyOnObjectiveBreak = true;
+      const u1 = ctx.events.on(
+        'onMinionHit',
+        ({ destroyed, x, y }) => {
+          if (destroyed && ctx.spawnAllyBall(x, y + 18)) {
+            ctx.spawnFloatingText('+1 BALLE', x, y - 10, PALETTE.ally);
+          }
+        },
+        'relics',
+      );
+      const u2 = ctx.events.on(
+        'onBrickHit',
+        ({ isCore, destroyed, x, y }) => {
+          if (isCore && destroyed && ctx.spawnAllyBall(x, y + 24)) {
+            ctx.spawnFloatingText('+1 BALLE', x, y - 10, PALETTE.ally);
+          }
+        },
+        'relics',
+      );
+      return () => {
+        u1();
+        u2();
+      };
     },
   },
 ];
