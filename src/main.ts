@@ -32,6 +32,9 @@ function bootstrap(): void {
     onOpenGuide: (from) => engine?.openGuide(from),
     onCloseSub: () => engine?.closeSubOverlay(),
     onBuyUpgrade: (id) => engine?.buyMetaUpgrade(id),
+    onContinueInfinite: () => engine?.continueInfinite(),
+    onToggleReducedMotion: () => engine?.toggleReducedMotion(),
+    onResetProgress: () => engine?.resetAllProgress(),
   });
 
   uiRoot.append(hud.element, overlay.element);

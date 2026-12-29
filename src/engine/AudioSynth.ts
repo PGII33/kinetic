@@ -20,6 +20,10 @@ export class AudioSynth {
     return this.muted;
   }
 
+  setMuted(value: boolean): void {
+    this.muted = value;
+  }
+
   setBiome(biome: BiomeId): void {
     this.biome = biome;
   }

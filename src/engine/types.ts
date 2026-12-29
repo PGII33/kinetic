@@ -70,6 +70,7 @@ export type GamePhase =
   | 'paused'
   | 'relic-draft'
   | 'altar'
+  | 'victory'
   | 'gameover';
 
 export type BallKind = 'main' | 'ally' | 'hostile';
@@ -299,6 +300,8 @@ export interface MetaState {
   totalRuns: number;
   totalBosses: number;
   tutorialDismissed: boolean;
+  muted: boolean;
+  reducedMotion: boolean;
   upgrades: Record<MetaUpgradeId, number>;
 }
 
@@ -413,6 +416,8 @@ export interface HudSnapshot {
   bestRoom: number;
   totalRuns: number;
   totalBosses: number;
+  victoryBonusShards: number;
+  reducedMotion: boolean;
 }
 
 export interface FloatingCallout {

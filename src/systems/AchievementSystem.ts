@@ -7,6 +7,7 @@ interface AchievementStats {
   vaultsOpened: number;
   bossesKilled: number;
   flawlessBosses: number;
+  campaignWins: number;
   totalPerfects: number;
   totalBricks: number;
   totalMinions: number;
@@ -105,6 +106,14 @@ export const ACHIEVEMENTS: ReadonlyArray<AchievementDef> = [
     target: 5,
     getValue: (s) => s.totalUpgradesBought,
   },
+  {
+    id: 'citadel-champion',
+    name: 'Champion',
+    description: 'Vaincs NEXUS-05 et termine le Secteur 5.',
+    reward: 100,
+    target: 1,
+    getValue: (s) => s.campaignWins,
+  },
 ];
 
 interface PersistedData {
@@ -118,6 +127,7 @@ function defaultStats(): AchievementStats {
     vaultsOpened: 0,
     bossesKilled: 0,
     flawlessBosses: 0,
+    campaignWins: 0,
     totalPerfects: 0,
     totalBricks: 0,
     totalMinions: 0,
@@ -175,6 +185,12 @@ export class AchievementSystem {
     if (totalBought <= this.stats.totalUpgradesBought) return [];
     this.stats.totalUpgradesBought = totalBought;
     return this.evaluateAndSave();
+  }
+
+  reset(): void {
+    this.stats = defaultStats();
+    this.unlocked.clear();
+    this.save();
   }
 
   private evaluateAndSave(): Array<{ name: string; reward: number }> {

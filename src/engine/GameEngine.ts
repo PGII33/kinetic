@@ -82,6 +82,9 @@ export class GameEngine {
   private koTransitionTimer = 0;
   private koBannerText: string | null = null;
   private bossIntroBannerTimer = 0;
+  private biomeTransitionTimer = 0;
+  private victoryShownThisRun = false;
+  private victoryBonusShards = 0;
 
   private nextRoomChoices: NextRoomPreview[] = [];
   private selectedNextRoomKind: RoomKind | null = null;
@@ -122,11 +125,13 @@ export class GameEngine {
     });
 
     this.wireCoreFeedbackListeners();
+    this.audio.setMuted(this.meta.muted);
     this.playerMaxHp = this.meta.startingMaxHp;
     this.playerHp = this.playerMaxHp;
     this.setupRoom(1, false);
     this.handleResize();
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.handleMenuKeydown);
     this.emitHudSnapshot();
     this.startLoop();
   }
@@ -157,6 +162,8 @@ export class GameEngine {
     this.lastRunReward = null;
     this.koTransitionTimer = 0;
     this.koBannerText = null;
+    this.victoryShownThisRun = false;
+    this.victoryBonusShards = 0;
     this.nextRoomChoices = [];
     this.selectedNextRoomKind = null;
     this.chosenMidKindForSector = null;
@@ -318,7 +325,34 @@ export class GameEngine {
 
   toggleMute(): void {
     this.audio.unlock();
-    this.audio.toggleMute();
+    const muted = this.audio.toggleMute();
+    this.meta.setMuted(muted);
+    this.emitHudSnapshot();
+  }
+
+  toggleReducedMotion(): void {
+    this.meta.toggleReducedMotion();
+    this.shakeIntensity = 0;
+    this.emitHudSnapshot();
+  }
+
+  resetAllProgress(): void {
+    this.meta.resetAll();
+    this.achievements.reset();
+    this.audio.setMuted(false);
+    this.playerMaxHp = this.meta.startingMaxHp;
+    this.playerHp = this.playerMaxHp;
+    this.emitHudSnapshot();
+  }
+
+  continueInfinite(): void {
+    if (this.phase !== 'victory') return;
+    this.audio.unlock();
+    this.relics.rollDraft(this.playerHp < this.playerMaxHp);
+    const choices = getNextRoomChoices(this.room + 1);
+    this.nextRoomChoices = choices;
+    this.selectedNextRoomKind = choices[0]?.roomKind ?? null;
+    this.phase = 'relic-draft';
     this.emitHudSnapshot();
   }
 
@@ -328,9 +362,43 @@ export class GameEngine {
       this.rafId = null;
     }
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleMenuKeydown);
     this.input.destroy();
     this.events.clear();
   }
+
+  private readonly handleMenuKeydown = (ev: KeyboardEvent): void => {
+    const key = ev.key;
+    if (ev.repeat) return;
+
+    if (this.phase === 'title' && (key === 'Enter' || key === ' ')) {
+      ev.preventDefault();
+      this.startNewRun();
+      return;
+    }
+    if (this.phase === 'gameover' && key === 'Enter') {
+      ev.preventDefault();
+      this.startNewRun();
+      return;
+    }
+    if (this.phase === 'relic-draft' && (key === '1' || key === '2' || key === '3')) {
+      const idx = Number(key) - 1;
+      const opt = this.relics.draftOptions[idx];
+      if (opt) {
+        ev.preventDefault();
+        this.selectRelic(opt.id);
+      }
+      return;
+    }
+    if (this.phase === 'altar' && (key === '1' || key === '2' || key === '3')) {
+      const opts = this.getAltarOptions();
+      const picked = opts[Number(key) - 1];
+      if (picked && !picked.disabled) {
+        ev.preventDefault();
+        this.selectAltarOption(picked.id);
+      }
+    }
+  };
 
   private createRelicContext(): RelicContext {
     return {
@@ -638,9 +706,13 @@ export class GameEngine {
   }
 
   private setupRoom(roomNumber: number, resetServe: boolean, kindOverride?: RoomKind | null): void {
+    const prevBiome = this.roomConfig.biomeId;
     this.room = roomNumber;
     this.roomConfig = createRoomConfig(roomNumber, kindOverride);
     this.audio.setBiome(this.roomConfig.biomeId);
+    if (resetServe && prevBiome !== this.roomConfig.biomeId) {
+      this.biomeTransitionTimer = 0.85;
+    }
     this.tookDamageInCurrentRoom = false;
     this.handleAchievementUnlocks(this.achievements.recordMax('bestSector', this.roomConfig.sector));
     this.boss.configure(this.roomConfig);
@@ -708,6 +780,9 @@ export class GameEngine {
 
     if (this.bossIntroBannerTimer > 0) {
       this.bossIntroBannerTimer = Math.max(0, this.bossIntroBannerTimer - dt);
+    }
+    if (this.biomeTransitionTimer > 0) {
+      this.biomeTransitionTimer = Math.max(0, this.biomeTransitionTimer - dt);
     }
     if (this.playerInvulnTimer > 0) {
       this.playerInvulnTimer = Math.max(0, this.playerInvulnTimer - dt);
@@ -949,6 +1024,17 @@ export class GameEngine {
 
   private finalizeRoomClear(): void {
     this.koBannerText = null;
+    // Victoire de campagne à la fin du Secteur 5 (Salle 20 : NEXUS-05)
+    if (!this.victoryShownThisRun && this.room === ARENA.roomsPerSector * 5) {
+      this.victoryShownThisRun = true;
+      const bonus = Math.round(60 * this.meta.shardMultiplier);
+      this.victoryBonusShards = this.meta.awardShards(bonus);
+      this.runShardsEarned += this.victoryBonusShards;
+      this.handleAchievementUnlocks(this.achievements.increment('campaignWins', 1));
+      this.phase = 'victory';
+      this.emitHudSnapshot();
+      return;
+    }
     this.relics.rollDraft(this.playerHp < this.playerMaxHp);
     const choices = getNextRoomChoices(this.room + 1);
     this.nextRoomChoices = choices;
@@ -981,6 +1067,7 @@ export class GameEngine {
   }
 
   private addShake(amount: number): void {
+    if (this.meta.reducedMotion) return;
     this.shakeIntensity = Math.min(16, Math.max(this.shakeIntensity, amount));
   }
 
@@ -1028,6 +1115,16 @@ export class GameEngine {
 
     this.particles.render(ctx);
     this.renderDiegeticHints(ctx);
+
+    // Voile de transition doux lors d'un changement de biome / secteur
+    if (this.biomeTransitionTimer > 0 && !this.meta.reducedMotion) {
+      const a = Math.min(1, this.biomeTransitionTimer / 0.85);
+      ctx.save();
+      ctx.fillStyle = PALETTE.white;
+      ctx.globalAlpha = a * 0.14;
+      ctx.fillRect(ARENA.wallX, ARENA.goalTopY, ARENA.width - ARENA.wallX * 2, ARENA.goalBottomY - ARENA.goalTopY);
+      ctx.restore();
+    }
 
     ctx.restore();
   }
@@ -1255,6 +1352,8 @@ export class GameEngine {
       bestRoom: this.meta.bestRoom,
       totalRuns: this.meta.totalRuns,
       totalBosses: this.meta.totalBosses,
+      victoryBonusShards: this.victoryBonusShards,
+      reducedMotion: this.meta.reducedMotion,
     });
   }
 }

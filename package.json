@@ -1,15 +1,16 @@
 {
   "name": "kinetic",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Kinetic — Prototype de Pong roguelite vertical (TypeScript + Vite + Canvas 2D + PWA)",
+  "description": "Kinetic — Pong roguelite vertical cyber-épuré (TypeScript + Vite + Canvas 2D + PWA)",
   "packageManager": "pnpm@10.0.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "verify": "node --input-type=module -e \"import { createRequire } from 'node:module'; const req = createRequire(import.meta.url); const viteReq = createRequire(req.resolve('vite')); viteReq('esbuild').buildSync({ entryPoints: ['scripts/verify-core.ts'], bundle: true, platform: 'node', format: 'esm', outfile: '/tmp/kinetic-verify.mjs' });\" && node /tmp/kinetic-verify.mjs && rm -f /tmp/kinetic-verify.mjs",
     "icons": "node scripts/generate-icons.mjs"
   },
   "devDependencies": {

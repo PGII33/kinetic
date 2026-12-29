@@ -376,6 +376,46 @@ body {
   cursor: not-allowed;
 }
 
+.shop-footer-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(248, 250, 252, 0.08);
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.shop-toggles {
+  display: flex;
+  gap: 6px;
+}
+
+.mini-btn {
+  border: 1px solid var(--line);
+  background: rgba(248, 250, 252, 0.04);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  border-color: var(--cyan);
+  color: var(--white);
+}
+
+.mini-btn.is-danger {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: rgba(251, 113, 133, 0.14);
+}
+
 .hud-sep {
   opacity: 0.35;
 }

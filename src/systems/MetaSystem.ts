@@ -97,6 +97,8 @@ function createDefaultMetaState(): MetaState {
     totalRuns: 0,
     totalBosses: 0,
     tutorialDismissed: false,
+    muted: false,
+    reducedMotion: false,
     upgrades: {
       maxHp: 0,
       paddleWidth: 0,
@@ -142,6 +144,30 @@ export class MetaSystem {
 
   get tutorialDismissed(): boolean {
     return this.state.tutorialDismissed;
+  }
+
+  get muted(): boolean {
+    return this.state.muted;
+  }
+
+  get reducedMotion(): boolean {
+    return this.state.reducedMotion;
+  }
+
+  setMuted(muted: boolean): void {
+    this.state.muted = muted;
+    this.save();
+  }
+
+  toggleReducedMotion(): boolean {
+    this.state.reducedMotion = !this.state.reducedMotion;
+    this.save();
+    return this.state.reducedMotion;
+  }
+
+  resetAll(): void {
+    this.state = createDefaultMetaState();
+    this.save();
   }
 
   get startingMaxHp(): number {
@@ -297,6 +323,8 @@ export class MetaSystem {
         totalRuns: Math.max(0, Math.floor(Number(parsed.totalRuns) || 0)),
         totalBosses: Math.max(0, Math.floor(Number(parsed.totalBosses) || 0)),
         tutorialDismissed: Boolean(parsed.tutorialDismissed),
+        muted: Boolean(parsed.muted),
+        reducedMotion: Boolean(parsed.reducedMotion),
         upgrades,
       };
     } catch {

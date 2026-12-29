@@ -49,11 +49,20 @@ function testMetaProgression(): void {
   assert.equal(meta.purchaseUpgrade('startingEnergy'), true);
   assert.ok(meta.startingEnergy > 48);
 
+  meta.setMuted(true);
+  assert.equal(meta.toggleReducedMotion(), true);
+
   // Verify persistence across reload
   const reloaded = new MetaSystem();
   assert.equal(reloaded.startingMaxHp, 5);
   assert.equal(reloaded.shards, meta.shards);
-  console.log('✓ MetaSystem persistence & caps OK');
+  assert.equal(reloaded.muted, true);
+  assert.equal(reloaded.reducedMotion, true);
+
+  reloaded.resetAll();
+  assert.equal(reloaded.startingMaxHp, 3);
+  assert.equal(reloaded.shards, 0);
+  console.log('✓ MetaSystem persistence, settings, reset & caps OK');
 }
 
 function testRoomsAndBranching(): void {
@@ -309,7 +318,12 @@ function testAchievements(): void {
   // Verify persistence
   const reloaded = new AchievementSystem();
   assert.equal(reloaded.unlockedCount, 2);
-  console.log('✓ AchievementSystem thresholds, rewards & persistence OK');
+  const win = reloaded.increment('campaignWins', 1);
+  assert.equal(win.length, 1);
+  assert.equal(win[0]!.reward, 100);
+  reloaded.reset();
+  assert.equal(reloaded.unlockedCount, 0);
+  console.log('✓ AchievementSystem thresholds, campaign win, rewards & reset OK');
 }
 
 testMetaProgression();

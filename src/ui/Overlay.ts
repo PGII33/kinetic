@@ -12,6 +12,9 @@ export interface OverlayCallbacks {
   onOpenGuide: (from: 'title' | 'paused') => void;
   onCloseSub: () => void;
   onBuyUpgrade: (id: MetaUpgradeId) => void;
+  onContinueInfinite: () => void;
+  onToggleReducedMotion: () => void;
+  onResetProgress: () => void;
 }
 
 /**
@@ -22,6 +25,7 @@ export class Overlay {
   private readonly callbacks: OverlayCallbacks;
   private lastRenderKey = '';
   private shopTab: 'upgrades' | 'achievements' = 'upgrades';
+  private resetConfirmArmed = false;
 
   constructor(callbacks: OverlayCallbacks) {
     this.callbacks = callbacks;
@@ -48,6 +52,8 @@ export class Overlay {
       snap.bestScore,
       snap.bestRoom,
       snap.achievementsUnlockedCount,
+      snap.reducedMotion ? 1 : 0,
+      this.resetConfirmArmed ? 1 : 0,
       snap.nextRoomPreview?.room ?? '',
       snap.selectedNextRoomKind ?? '',
       snap.draftOptions.map((o) => `${o.id}:${o.currentStacks}`).join(','),
@@ -82,6 +88,9 @@ export class Overlay {
         break;
       case 'altar':
         this.renderAltar(snap);
+        break;
+      case 'victory':
+        this.renderVictory(snap);
         break;
       case 'gameover':
         this.renderGameOver(snap);
@@ -208,6 +217,15 @@ export class Overlay {
             : `<p class="lead-compact">Chaque succès débloque automatiquement sa récompense en ◇ Éclats.</p>
                <div class="upgrade-list">${achievementsHtml}</div>`
         }
+        <div class="shop-footer-meta">
+          <span>${snap.totalRuns} RUNS · ${snap.totalBosses} SALLES</span>
+          <div class="shop-toggles">
+            <button type="button" class="mini-btn" data-action="motion">${snap.reducedMotion ? 'EFFETS: DOUX' : 'EFFETS: MAX'}</button>
+            <button type="button" class="mini-btn ${this.resetConfirmArmed ? 'is-danger' : ''}" data-action="reset">
+              ${this.resetConfirmArmed ? 'CONFIRMER ?' : 'RESET'}
+            </button>
+          </div>
+        </div>
         <div class="btn-row">
           <button type="button" class="ghost-btn" data-action="back">RETOUR</button>
           <button type="button" class="primary-btn" data-action="play-now">JOUER</button>
@@ -215,8 +233,25 @@ export class Overlay {
       </div>
     `;
 
-    this.bind('[data-action="back"]', () => this.callbacks.onCloseSub());
-    this.bind('[data-action="play-now"]', () => this.callbacks.onStart());
+    this.bind('[data-action="back"]', () => {
+      this.resetConfirmArmed = false;
+      this.callbacks.onCloseSub();
+    });
+    this.bind('[data-action="play-now"]', () => {
+      this.resetConfirmArmed = false;
+      this.callbacks.onStart();
+    });
+    this.bind('[data-action="motion"]', () => this.callbacks.onToggleReducedMotion());
+    this.bind('[data-action="reset"]', () => {
+      if (!this.resetConfirmArmed) {
+        this.resetConfirmArmed = true;
+        this.lastRenderKey = '';
+        this.update(snap);
+        return;
+      }
+      this.resetConfirmArmed = false;
+      this.callbacks.onResetProgress();
+    });
     this.element.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const t = btn.dataset.tab as 'upgrades' | 'achievements' | undefined;
@@ -323,14 +358,14 @@ export class Overlay {
     const next = snap.nextRoomPreview;
     const choices = snap.nextRoomChoices;
     const cards = snap.draftOptions
-      .map((opt) => {
+      .map((opt, idx) => {
         const lvlLabel = opt.isRepair
           ? 'SOIN IMMÉDIAT'
           : `NIV. ${opt.currentStacks + 1}/${opt.maxStacks}`;
         return `
           <button type="button" class="relic-card accent-${opt.accent}" data-relic-id="${opt.id}">
             <div class="relic-card-top">
-              <span class="relic-tag">${opt.tag}</span>
+              <span class="relic-tag">[${idx + 1}] ${opt.tag}</span>
               <span class="relic-lvl">${lvlLabel}</span>
             </div>
             <div class="relic-name">${opt.name}</div>
@@ -397,7 +432,7 @@ export class Overlay {
   private renderAltar(snap: HudSnapshot): void {
     const cards = snap.altarOptions
       .map(
-        (opt) => `
+        (opt, idx) => `
           <button
             type="button"
             class="relic-card accent-${opt.accent === 'danger' ? 'orange' : opt.accent === 'shard' ? 'white' : opt.accent}"
@@ -405,7 +440,7 @@ export class Overlay {
             ${opt.disabled ? 'disabled' : ''}
           >
             <div class="relic-card-top">
-              <span class="relic-tag">${opt.tag}</span>
+              <span class="relic-tag">[${idx + 1}] ${opt.tag}</span>
               <span class="relic-lvl">${opt.disabled ? 'INDISPONIBLE' : 'AVANT LE BOSS'}</span>
             </div>
             <div class="relic-name">${opt.title}</div>
@@ -434,6 +469,42 @@ export class Overlay {
         if (id) this.callbacks.onSelectAltar(id);
       });
     });
+  }
+
+  private renderVictory(snap: HudSnapshot): void {
+    this.element.innerHTML = `
+      <div class="modal modal-wide">
+        <div class="eyebrow hl-shard">CITADELLE CONQUISE · SECTEUR 5</div>
+        <h2 class="modal-heading">VICTOIRE !</h2>
+        <p class="lead-compact">Tu as vaincu NEXUS-05 et traversé les 5 biomes.</p>
+
+        <div class="reward-banner">
+          <span>PRIME DE VICTOIRE</span>
+          <strong class="hl-shard">+${snap.victoryBonusShards} ◇</strong>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box"><span>SCORE</span><strong>${snap.score}</strong></div>
+          <div class="stat-box"><span>BRIQUES</span><strong>${snap.bricksBroken}</strong></div>
+          <div class="stat-box"><span>SBIRES</span><strong>${snap.minionsBroken}</strong></div>
+          <div class="stat-box"><span>PARFAITS</span><strong>${snap.perfectCount}</strong></div>
+          <div class="stat-box"><span>MAX RALLY</span><strong>${snap.maxRally}</strong></div>
+          <div class="stat-box"><span>ÉCLATS RUN</span><strong>+${snap.runShardsEarned}</strong></div>
+        </div>
+
+        <div class="btn-stack">
+          <button type="button" class="primary-btn" data-action="infinite">CONTINUER EN INFINI (MK-2)</button>
+          <div class="btn-row">
+            <button type="button" class="ghost-btn" data-action="restart">NOUVELLE RUN</button>
+            <button type="button" class="ghost-btn" data-action="title">MENU</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bind('[data-action="infinite"]', () => this.callbacks.onContinueInfinite());
+    this.bind('[data-action="restart"]', () => this.callbacks.onRestart());
+    this.bind('[data-action="title"]', () => this.callbacks.onReturnTitle());
   }
 
   private renderGameOver(snap: HudSnapshot): void {
